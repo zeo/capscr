@@ -1,103 +1,108 @@
 use super::*;
 
+fn scan_captures(
+    output: &std::path::Path,
+    cache: Option<&std::path::Path>,
+    limit: usize,
+) -> Vec<HistoryEntry> {
+    use std::cmp::Reverse;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    // Keep only a bounded window of candidates. Defer full paths, HDR lookup
+    // and upload metadata until we know which rows the UI will receive.
+    struct Candidate<'a> {
+        root: &'a Path,
+        name: std::ffi::OsString,
+        size_bytes: u64,
+        modified_unix: u64,
+        sequence: usize,
+        is_gif: bool,
+        is_mp4: bool,
+    }
+
+    // Directory order breaks ties exactly as the old stable timestamp sort did.
+    let rank = |row: &Candidate| (Reverse(row.modified_unix), row.sequence);
+    let mut candidates = Vec::new();
+    let mut filenames = HashSet::new();
+    let mut sequence = 0;
+    for (source, root) in std::iter::once(output).chain(cache).enumerate() {
+        let Ok(read) = std::fs::read_dir(root) else { continue };
+        for entry in read.flatten() {
+            let name = entry.file_name();
+            // The output directory shadows cache names, even for excluded
+            // files. Keep sidecar names from both folders until the end.
+            let first = name.to_str().is_some_and(|s| filenames.insert(s.to_owned()));
+            if source != 0 && !first {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_file())
+                || name.to_str().is_some_and(|s| s.ends_with(".hdr.png"))
+            {
+                continue;
+            }
+            let Some(ext) = Path::new(&name).extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            let ext = ext.to_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "jxl" | "mp4"
+            ) {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else { continue };
+            let modified_unix = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            candidates.push(Candidate {
+                root,
+                name,
+                size_bytes: metadata.len(),
+                modified_unix,
+                sequence,
+                is_gif: ext == "gif",
+                is_mp4: ext == "mp4",
+            });
+            sequence += 1;
+            if candidates.len() == limit * 2 {
+                candidates.select_nth_unstable_by_key(limit, rank);
+                candidates.truncate(limit);
+            }
+        }
+    }
+
+    candidates.sort_unstable_by_key(rank);
+    candidates.truncate(limit);
+    candidates
+        .into_iter()
+        .map(|row| {
+            let path = row.root.join(&row.name);
+            let has_hdr = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| filenames.contains(&format!("{stem}.hdr.png")));
+            let path = path.to_string_lossy();
+            HistoryEntry {
+                path: path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+                filename: row.name.into_string().unwrap_or_default(),
+                size_bytes: row.size_bytes,
+                modified_unix: row.modified_unix,
+                is_gif: row.is_gif,
+                is_mp4: row.is_mp4,
+                has_hdr,
+                uploads: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 pub fn list_captures(state: &AppState) -> Result<Vec<HistoryEntry>, String> {
-    let config = state.config.lock().unwrap().clone();
-    let dir = config.output.directory.clone();
-
-    let mut filenames: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut dir_entries: Vec<std::fs::DirEntry> = Vec::new();
-
-    if dir.exists() {
-        if let Ok(read) = std::fs::read_dir(&dir) {
-            for entry in read.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    filenames.insert(name.to_string());
-                }
-                dir_entries.push(entry);
-            }
-        }
-    }
-
-    if let Some(h_dir) = history_dir() {
-        if h_dir.exists() {
-            if let Ok(read) = std::fs::read_dir(&h_dir) {
-                for entry in read.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if !filenames.contains(name) {
-                            filenames.insert(name.to_string());
-                            dir_entries.push(entry);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut entries: Vec<HistoryEntry> = Vec::new();
-    for entry in &dir_entries {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase())
-            .unwrap_or_default();
-        if !matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "jxl" | "mp4"
-        ) {
-            continue;
-        }
-        let filename = path
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or("")
-            .to_string();
-        if filename.ends_with(".hdr.png") {
-            continue;
-        }
-        let metadata = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let modified_unix = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        let has_hdr = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|stem| filenames.contains(&format!("{stem}.hdr.png")))
-            .unwrap_or(false);
-
-        let path_str = path.to_string_lossy().to_string();
-        let path_clean = if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
-            stripped.to_string()
-        } else {
-            path_str
-        };
-
-        let is_mp4 = ext == "mp4";
-        entries.push(HistoryEntry {
-            path: path_clean,
-            filename,
-            size_bytes: metadata.len(),
-            modified_unix,
-            is_gif: ext == "gif",
-            is_mp4,
-            has_hdr,
-            uploads: Vec::new(),
-        });
-    }
-
-    entries.sort_by_key(|e| std::cmp::Reverse(e.modified_unix));
-    entries.truncate(1000);
+    let dir = state.config.lock().unwrap().output.directory.clone();
+    let mut entries = scan_captures(&dir, history_dir().as_deref(), 1000);
     state.with_upload_records(|records| {
         for entry in &mut entries {
             entry.uploads = records
@@ -301,6 +306,73 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
         return Err(error.into());
     }
     Ok(thumb)
+}
+
+#[cfg(test)]
+mod history_scan_tests {
+    use super::scan_captures;
+    use std::fs;
+
+    #[test]
+    fn output_names_shadow_cache_entries_and_late_sidecars_are_resolved() {
+        let out = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::write(out.path().join("still.JPG"), b"out").unwrap();
+        fs::write(cache.path().join("still.JPG"), b"cached").unwrap();
+        fs::create_dir(out.path().join("folder.png")).unwrap();
+        fs::write(cache.path().join("folder.png"), b"shadowed").unwrap();
+        fs::write(out.path().join("movie.hdr.png"), b"sidecar").unwrap();
+        fs::write(cache.path().join("movie.MP4"), b"movie").unwrap();
+        fs::write(cache.path().join("notes.txt"), b"ignored").unwrap();
+
+        let scan = || scan_captures(out.path(), Some(cache.path()), 10);
+        let rows = scan();
+        assert_eq!(rows.len(), 2);
+        let still = rows.iter().find(|r| r.filename == "still.JPG").unwrap();
+        assert_eq!(still.size_bytes, 3);
+        assert!(!still.has_hdr);
+        assert!(rows.iter().any(|r| r.is_mp4 && r.has_hdr));
+
+        let sidecar = cache.path().join("still.hdr.png");
+        fs::write(&sidecar, b"later").unwrap();
+        let rows = scan();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.has_hdr));
+        fs::remove_file(sidecar).unwrap();
+        assert_eq!(scan().iter().filter(|r| r.has_hdr).count(), 1);
+    }
+
+    #[test]
+    fn equal_timestamps_keep_earlier_rows_across_repeated_partitions() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let out = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let stamp = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        for i in 0..11 {
+            let folder = if i < 2 { out.path() } else { cache.path() };
+            fs::File::create(folder.join(format!("frame-{i}.gif")))
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        }
+
+        let scan = || scan_captures(out.path(), Some(cache.path()), 2);
+        let rows = scan();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.is_gif));
+        assert!(rows.iter().any(|r| r.filename == "frame-0.gif"));
+        assert!(rows.iter().any(|r| r.filename == "frame-1.gif"));
+
+        fs::File::create(cache.path().join("latest.png"))
+            .unwrap()
+            .set_modified(stamp + Duration::from_secs(5))
+            .unwrap();
+        let rows = scan();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].filename, "latest.png");
+        assert!(matches!(rows[1].filename.as_str(), "frame-0.gif" | "frame-1.gif"));
+    }
 }
 
 #[cfg(test)]
