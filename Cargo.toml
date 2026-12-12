@@ -27,7 +27,7 @@ devtools = []
 ceri = { git = "https://github.com/zeo/ceri", rev = "b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923", default-features = false }
 
 # Global hotkeys (native, OS-event-driven via crossbeam channel)
-global-hotkey = "0.8"
+global-hotkey = "0.11"
 
 # Used to select between the hotkey-event channel and the reload-command
 # channel in the hotkey thread — replaces a 100ms busy-poll loop that drained
