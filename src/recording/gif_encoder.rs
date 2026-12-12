@@ -2108,7 +2108,7 @@ mod tests {
         let tile = &samples[..7 * 5 * 4];
         let previous = [0; 11 * 7 * 4];
         let mut current = previous;
-        for (i, row) in tile.chunks_exact(7 * 4).enumerate() {
+        for (i, row) in tile.as_chunks::<{ 7 * 4 }>().0.iter().enumerate() {
             let at = ((1 + i) * 11 + 2) * 4;
             current[at..at + row.len()].copy_from_slice(row);
         }
