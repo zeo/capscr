@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { batch, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { invoke, listen } from "../host";
 import { IS_LINUX } from "../keys";
 
@@ -36,17 +36,23 @@ export function RecBar() {
   const [now, setNow] = createSignal(performance.now());
   let receivedAt = performance.now();
   const apply = (state: BarState) => {
-    receivedAt = performance.now();
-    setNow(receivedAt);
-    setBar(state);
+    batch(() => {
+      receivedAt = performance.now();
+      setNow(receivedAt);
+      setBar(state);
+    });
   };
   const elapsed = () =>
     bar().active_ms + (bar().mode === "recording" ? now() - receivedAt : 0);
 
-  const tick = setInterval(() => {
-    if (bar().mode === "recording") setNow(performance.now());
-  }, 250);
-  onCleanup(() => clearInterval(tick));
+  // The bar stays loaded in the tray. Sleep until the displayed second
+  // changes and cancel the pending tick on pause, stop or disposal.
+  createEffect(() => {
+    if (bar().mode !== "recording") return;
+    const delay = Math.ceil(1000 - (elapsed() % 1000));
+    const tick = setTimeout(() => setNow(performance.now()), delay);
+    onCleanup(() => clearTimeout(tick));
+  });
 
   const record = () => invoke("recbar_record").catch(() => {});
   const cancel = () => invoke("recbar_cancel").catch(() => {});
