@@ -1230,11 +1230,14 @@ impl GifRecorder {
         };
 
         let mut global = None;
+        let mut spare = None;
         if opts.palette == GifPalette::Global {
             let num_frames = spool.len();
             let mut samples = Vec::new();
             for i in (0..num_frames).step_by((num_frames / 15).max(1)) {
-                sample_pixels(spool.read_frame(i)?.as_raw(), &mut samples);
+                let frame = spool.read_frame_reusing(i, spare)?;
+                sample_pixels(frame.as_raw(), &mut samples);
+                spare = Some(frame);
             }
             global = Some(Quantizer::new(&samples, colors));
         }
@@ -1260,9 +1263,11 @@ impl GifRecorder {
                 if delay == 0 {
                     continue;
                 }
-                let frame = spool.read_frame(frame_idx)?;
+                let frame = spool.read_frame_reusing(frame_idx, spare.take())?;
                 let frame = if frame.dimensions() != (out_width, out_height) {
-                    image::imageops::resize(&frame, out_width, out_height, filter)
+                    let resized = image::imageops::resize(&frame, out_width, out_height, filter);
+                    spare = Some(frame);
+                    resized
                 } else {
                     frame
                 };
@@ -1297,7 +1302,14 @@ impl GifRecorder {
                     buffer: std::borrow::Cow::Owned(buffer),
                     ..Default::default()
                 })?;
-                previous = opts.diff_frames.then_some(frame);
+                // Reuse the original input after scaling; otherwise recycle
+                // the newest image that isn't needed for the next delta.
+                let retired = if opts.diff_frames {
+                    previous.replace(frame)
+                } else {
+                    Some(frame)
+                };
+                spare = spare.or(retired);
             }
         } // encoder and file handle dropped here, so every byte is flushed before the size check
 

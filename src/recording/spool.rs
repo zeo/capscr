@@ -103,6 +103,16 @@ impl FrameSpool {
     }
 
     pub fn read_frame(&mut self, idx: usize) -> Result<RgbaImage> {
+        self.read_frame_reusing(idx, None)
+    }
+
+    /// Recycle an image no longer needed by the encoder. A complete read
+    /// overwrites every byte; a different byte length gets fresh storage.
+    pub(super) fn read_frame_reusing(
+        &mut self,
+        idx: usize,
+        spare: Option<RgbaImage>,
+    ) -> Result<RgbaImage> {
         let meta = *self
             .metas
             .get(idx)
@@ -111,7 +121,10 @@ impl FrameSpool {
             .checked_mul(meta.height as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| anyhow!("frame dimensions overflow"))?;
-        let mut buffer = vec![0u8; len];
+        let mut buffer = spare
+            .map(RgbaImage::into_raw)
+            .filter(|bytes| bytes.len() == len)
+            .unwrap_or_else(|| vec![0u8; len]);
         self.file.seek(SeekFrom::Start(meta.offset))?;
         self.file.read_exact(&mut buffer)?;
         // subsequent pushes append at the tracked offset regardless of the
@@ -220,6 +233,28 @@ mod tests {
     fn free_disk_space_reports_a_nonzero_figure() {
         let probe = std::env::temp_dir().join("capscr-spool-probe");
         assert!(free_disk_space(&probe).is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn recycled_reads_replace_pixels_and_keep_the_append_position() {
+        let mut spool = FrameSpool::create().unwrap();
+        let first = solid_frame(8, 6, 21);
+        let second = solid_frame(6, 8, 42);
+        let smaller = solid_frame(4, 3, 73);
+        assert!(spool.push(&first, Duration::ZERO).unwrap());
+        assert!(spool.push(&second, Duration::from_millis(50)).unwrap());
+
+        let spare = spool.read_frame(1).unwrap();
+        let storage = spare.as_raw().as_ptr();
+        let frame = spool.read_frame_reusing(0, Some(spare)).unwrap();
+        assert_eq!(frame.as_raw().as_ptr(), storage);
+        assert_eq!(frame, first);
+
+        assert!(spool.push(&smaller, Duration::from_millis(100)).unwrap());
+        let frame = spool.read_frame_reusing(2, Some(frame)).unwrap();
+        assert_eq!(frame, smaller);
+        let frame = spool.read_frame_reusing(1, Some(frame)).unwrap();
+        assert_eq!(frame, second);
     }
 
     #[test]
