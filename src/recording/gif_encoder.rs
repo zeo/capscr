@@ -323,85 +323,94 @@ impl Quantizer {
     }
 }
 
-// floyd-steinberg when dithering. with `keep`, pixels equal to the previous
-// emitted frame get the skip index so the decoder leaves them on screen
+// Compare in RGBA space before allocating indexes. The transparent index is
+// reserved for unchanged pixels, so this is the same rectangle as cropping
+// afterward. Slice comparisons let whole unchanged rows skip per-pixel work.
+fn changed_bounds(
+    pixels: &[[u8; 4]],
+    previous: &[[u8; 4]],
+    width: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    debug_assert_eq!(pixels.len(), previous.len());
+    let rows = pixels.chunks_exact(width).zip(previous.chunks_exact(width));
+    let top = rows.clone().position(|(a, b)| a != b)?;
+    let bottom = rows.clone().rposition(|(a, b)| a != b)? + 1;
+    let (mut left, mut right) = (width, 0);
+    for (row, old) in rows.skip(top).take(bottom - top) {
+        if row[..left] != old[..left] {
+            left = row.iter().zip(old).position(|(a, b)| a != b).unwrap();
+        }
+        if row[right..] != old[right..] {
+            right = row.iter().zip(old).rposition(|(a, b)| a != b).unwrap() + 1;
+        }
+        if left == 0 && right == width {
+            break;
+        }
+    }
+    Some((left, top, right - left, bottom - top))
+}
+
+// Unchanged pixels never consume or propagate Floyd-Steinberg error. The
+// empty margins can therefore be dropped before dithering; keep the two
+// padding cells and the original row-major order inside the rectangle.
 fn quantize_frame(
     rgba: &[u8],
     width: usize,
     quantizer: &mut Quantizer,
     dither: bool,
     keep: Option<(&[u8], u8)>,
-) -> Vec<u8> {
+) -> (u32, u32, u32, u32, Vec<u8>) {
     let pixels = rgba.as_chunks::<4>().0;
-    let previous = keep.map(|(prev, skip)| (prev.as_chunks::<4>().0, skip));
-    let stride = width + 2;
+    let previous = keep.map(|(prev, _)| prev.as_chunks::<4>().0);
+    let skip = keep.map_or(0, |(_, skip)| skip);
+    let (left, top, w, h) = if let Some(prev) = previous {
+        let Some(bounds) = changed_bounds(pixels, prev, width) else {
+            // An unchanged frame still needs one transparent pixel for its delay.
+            return (0, 0, 1, 1, vec![skip]);
+        };
+        bounds
+    } else {
+        (0, 0, width, pixels.len() / width)
+    };
+    let stride = w + 2;
     let mut error = vec![[0i16; 3]; if dither { stride * 2 } else { 0 }];
-    let mut out = vec![0u8; pixels.len()];
-
-    for (i, px) in pixels.iter().enumerate() {
-        let x = i % width;
-        let row = (i / width) & 1;
-        let (cur, next) = (row * stride + x + 1, (row ^ 1) * stride + x + 1);
-        if dither && x == 0 {
-            error[(row ^ 1) * stride..(row ^ 1) * stride + stride].fill([0; 3]);
+    let mut out = vec![skip; w * h];
+    for (y, dest) in out.chunks_exact_mut(w).enumerate() {
+        let start = (top + y) * width + left;
+        let row = &pixels[start..start + w];
+        let old = previous.map(|p| &p[start..start + w]);
+        let cur = (y & 1) * stride + 1;
+        let next = ((y & 1) ^ 1) * stride + 1;
+        if dither {
+            error[next - 1..next - 1 + stride].fill([0; 3]);
         }
-        if let Some((prev, skip)) = previous {
-            if prev.get(i) == Some(px) {
-                out[i] = skip;
-                continue;
-            }
-        }
-        if !dither {
-            out[i] = quantizer.index(px[0], px[1], px[2]);
+        if old == Some(row) {
             continue;
         }
-        let e = error[cur];
-        let c = |k: usize| (px[k] as i16 + e[k]).clamp(0, 255);
-        let (r, g, b) = (c(0), c(1), c(2));
-        let idx = quantizer.index(r as u8, g as u8, b as u8);
-        out[i] = idx;
-        let p = &quantizer.palette[idx as usize * 3..idx as usize * 3 + 3];
-        for (k, v) in [r, g, b].into_iter().enumerate() {
-            let d = v - p[k] as i16;
-            error[cur + 1][k] += d * 7 / 16;
-            error[next - 1][k] += d * 3 / 16;
-            error[next][k] += d * 5 / 16;
-            error[next + 1][k] += d / 16;
+        for (x, (px, index)) in row.iter().zip(dest).enumerate() {
+            if old.is_some_and(|prev| prev[x] == *px) {
+                continue;
+            }
+            if !dither {
+                *index = quantizer.index(px[0], px[1], px[2]);
+                continue;
+            }
+            let e = error[cur + x];
+            let c = |k: usize| (px[k] as i16 + e[k]).clamp(0, 255);
+            let (r, g, b) = (c(0), c(1), c(2));
+            let idx = quantizer.index(r as u8, g as u8, b as u8);
+            *index = idx;
+            let p = &quantizer.palette[idx as usize * 3..idx as usize * 3 + 3];
+            for (k, v) in [r, g, b].into_iter().enumerate() {
+                let d = v - p[k] as i16;
+                error[cur + x + 1][k] += d * 7 / 16;
+                error[next + x - 1][k] += d * 3 / 16;
+                error[next + x][k] += d * 5 / 16;
+                error[next + x + 1][k] += d / 16;
+            }
         }
     }
-    out
-}
-
-// smallest rectangle holding every changed pixel; an unchanged frame still
-// needs one pixel to carry its delay
-fn crop_changed(
-    indexes: &[u8],
-    width: u32,
-    height: u32,
-    skip: u8,
-) -> (u32, u32, u32, u32, Vec<u8>) {
-    let w = width as usize;
-    let (mut x0, mut y0, mut x1, mut y1) = (w, height as usize, 0, 0);
-    for (i, _) in indexes.iter().enumerate().filter(|(_, &v)| v != skip) {
-        let (x, y) = (i % w, i / w);
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x + 1);
-        y1 = y1.max(y + 1);
-    }
-    if x1 == 0 {
-        return (0, 0, 1, 1, vec![skip]);
-    }
-    let buffer = (y0..y1)
-        .flat_map(|y| indexes[y * w + x0..y * w + x1].iter().copied())
-        .collect();
-    (
-        x0 as u32,
-        y0 as u32,
-        (x1 - x0) as u32,
-        (y1 - y0) as u32,
-        buffer,
-    )
+    (left as u32, top as u32, w as u32, h as u32, out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1267,22 +1276,14 @@ impl GifRecorder {
                         local.insert(Quantizer::new(&samples, colors))
                     }
                 };
-                let keep = previous
-                    .as_ref()
-                    .filter(|_| opts.diff_frames)
-                    .map(|p| (p.as_raw().as_slice(), skip));
-                let indexes = quantize_frame(
+                let keep = previous.as_ref().map(|p| (p.as_raw().as_slice(), skip));
+                let (left, top, width, height, buffer) = quantize_frame(
                     frame.as_raw(),
                     out_width as usize,
                     quantizer,
                     opts.dither,
                     keep,
                 );
-                let (left, top, width, height, buffer) = if keep.is_some() {
-                    crop_changed(&indexes, out_width, out_height, skip)
-                } else {
-                    (0, 0, out_width, out_height, indexes)
-                };
 
                 encoder.write_frame(&Frame {
                     width: width as u16,
@@ -1296,7 +1297,7 @@ impl GifRecorder {
                     buffer: std::borrow::Cow::Owned(buffer),
                     ..Default::default()
                 })?;
-                previous = Some(frame);
+                previous = opts.diff_frames.then_some(frame);
             }
         } // encoder and file handle dropped here, so every byte is flushed before the size check
 
@@ -2063,13 +2064,60 @@ mod tests {
 
     #[test]
     fn crop_covers_only_changed_pixels() {
-        let mut indexes = vec![9u8; 6 * 4];
-        indexes[6 + 2] = 1;
-        indexes[2 * 6 + 4] = 2;
-        let (left, top, width, height, buffer) = crop_changed(&indexes, 6, 4, 9);
-        assert_eq!((left, top, width, height), (2, 1, 3, 2));
-        assert_eq!(buffer, vec![1, 9, 9, 9, 9, 2]);
-        assert_eq!(crop_changed(&[9; 4], 2, 2, 9).4, vec![9]);
+        let previous = [[0u8; 4]; 24];
+        let mut current = previous;
+        assert_eq!(changed_bounds(&current, &previous, 6), None);
+        current[6 + 2][3] = 1; // alpha alone is a change too
+        current[2 * 6 + 4][0] = 2;
+        assert_eq!(changed_bounds(&current, &previous, 6), Some((2, 1, 3, 2)));
+        current[0][1] = 3;
+        current[23][2] = 4;
+        assert_eq!(changed_bounds(&current, &previous, 6), Some((0, 0, 6, 4)));
+    }
+
+    #[test]
+    fn cropped_dither_keeps_holes_and_unchanged_delays() {
+        let previous = vec![0u8; 13 * 9 * 4];
+        let mut current = previous.clone();
+        let samples: Vec<_> = (0..=255u8).flat_map(|v| [v, v / 2, 255 - v, 255]).collect();
+        let mut q = Quantizer::new(&samples, 32);
+        let keep = Some((previous.as_slice(), 32));
+        assert_eq!(
+            quantize_frame(&current, 13, &mut q, true, keep),
+            (0, 0, 1, 1, vec![32])
+        );
+        // Odd starting row, a completely unchanged row in the middle, and
+        // changes at both boundaries of the crop.
+        for (x, y) in [(5, 3), (6, 3), (6, 4), (7, 6)] {
+            let at = (y * 13 + x) * 4;
+            current[at..at + 4].copy_from_slice(&[80, 57, 159, 255]);
+        }
+        for dither in [false, true] {
+            let (x, y, w, h, out) = quantize_frame(&current, 13, &mut q, dither, keep);
+            assert_eq!((x, y, w, h), (5, 3, 3, 4));
+            assert_eq!(out.len(), 12);
+            for (i, &v) in out.iter().enumerate() {
+                assert_eq!(v != 32, matches!(i, 0 | 1 | 4 | 11));
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_dither_preserves_color_order_at_edges() {
+        let samples: Vec<_> = (0..=255u8).flat_map(|v| [v, v / 2, 255 - v, 255]).collect();
+        let tile = &samples[..7 * 5 * 4];
+        let previous = [0; 11 * 7 * 4];
+        let mut current = previous;
+        for (i, row) in tile.chunks_exact(7 * 4).enumerate() {
+            let at = ((1 + i) * 11 + 2) * 4;
+            current[at..at + row.len()].copy_from_slice(row);
+        }
+        let mut q = Quantizer::new(&samples, 8);
+        let mut reference = Quantizer::new(&samples, 8);
+        let crop = quantize_frame(&current, 11, &mut q, true, Some((&previous, 8)));
+        let indexes = quantize_frame(tile, 7, &mut reference, true, None).4;
+        assert_eq!(crop, (2, 1, 7, 5, indexes));
+        assert_eq!(q.cache, reference.cache);
     }
 
     fn moving_square(i: u32, width: u32, height: u32) -> RgbaImage {
