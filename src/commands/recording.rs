@@ -681,11 +681,12 @@ fn build_trim_args(
     let duration = format!("{duration:.3}");
     let args: Vec<&str> = match (kind, fast) {
         (RecordingKind::Mp4, true) => vec![
-            "-ss", &start, "-i", input, "-t", &duration, "-c", "copy", "-an", "-y", output,
+            "-ss", &start, "-i", input, "-t", &duration, "-map", "0:v:0", "-map", "0:a?", "-c",
+            "copy", "-y", output,
         ],
         (RecordingKind::Mp4, false) => vec![
-            "-i", input, "-ss", &start, "-t", &duration, "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-crf", "23", "-an", "-y", output,
+            "-i", input, "-ss", &start, "-t", &duration, "-map", "0:v:0", "-map", "0:a?", "-c:v",
+            "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-c:a", "aac", "-y", output,
         ],
         // the gif demuxer can't seek, so the cut happens after decoding
         (RecordingKind::Gif, _) => vec![
@@ -839,7 +840,7 @@ async fn run_recording_job(
 }
 
 // trim an mp4 or gif recording to [start_secs, end_secs) into a new file next
-// to the source and return its path. recordings are video-only, so audio is dropped
+// to the source and return its path, keeping any audio in an mp4
 pub async fn trim_recording(
     path: String,
     start_secs: f64,
@@ -1033,11 +1034,17 @@ mod recording_edit_tests {
         let fast = build_trim_args(RecordingKind::Mp4, "in.mp4", "out.mp4", 1.0, 2.5, true);
         assert_eq!(
             fast,
-            ["-ss", "1.000", "-i", "in.mp4", "-t", "2.500", "-c", "copy", "-an", "-y", "out.mp4"]
+            [
+                "-ss", "1.000", "-i", "in.mp4", "-t", "2.500", "-map", "0:v:0", "-map", "0:a?",
+                "-c", "copy", "-y", "out.mp4"
+            ]
         );
         let exact = build_trim_args(RecordingKind::Mp4, "in.mp4", "out.mp4", 1.0, 2.5, false);
         assert_eq!(&exact[..6], ["-i", "in.mp4", "-ss", "1.000", "-t", "2.500"]);
         assert!(exact.iter().any(|a| a == "libx264"));
+        assert!(exact.windows(2).any(|a| a == ["-map", "0:a?"]));
+        assert!(exact.windows(2).any(|a| a == ["-c:a", "aac"]));
+        assert!(!exact.iter().any(|a| a == "-an"));
         let gif = build_trim_args(RecordingKind::Gif, "in.gif", "out.gif", 0.0, 3.0, true);
         assert_eq!(&gif[..6], ["-i", "in.gif", "-ss", "0.000", "-t", "3.000"]);
         assert!(gif.iter().any(|a| a.contains("palettegen")));
