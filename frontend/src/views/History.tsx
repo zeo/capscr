@@ -1,7 +1,6 @@
 import {
   createEffect,
   createMemo,
-  createResource,
   createSignal,
   For,
   on,
@@ -11,7 +10,7 @@ import {
   untrack,
   type JSX,
 } from "solid-js";
-import { fileSrc, listen, type Unlisten } from "../host";
+import { fileSrc } from "../host";
 import {
   Copy,
   CloudOff,
@@ -28,6 +27,7 @@ import {
   Pin,
 } from "lucide-solid";
 import { api, type HistoryEntry } from "../api";
+import type { CaptureHistory } from "../captureHistory";
 import { hdrSupported } from "../hdrSupport";
 import { TrimModal } from "../components/TrimModal";
 import {
@@ -313,8 +313,7 @@ function formatDate(unix: number): string {
   });
 }
 
-export function History() {
-  const [entries, { refetch }] = createResource(api.listCaptures);
+export function History({ entries, loading, failed, refetch }: CaptureHistory) {
   const [outputDir, setOutputDir] = createSignal<string>("");
   const [screenshotHotkey, setScreenshotHotkey] = createSignal<string>("your screenshot key");
   const [recordGifHotkey, setRecordGifHotkey] = createSignal<string>("Ctrl+Shift+G");
@@ -341,37 +340,6 @@ export function History() {
   const [filter, setFilter] = createSignal<FilterKind>("all");
   // path of the recording currently open in the trim modal, or null
   const [trimPath, setTrimPath] = createSignal<string | null>(null);
-
-  // live-refresh the grid when a new capture lands so the user doesn't
-  // have to click "reload" after every screenshot. Coalesce rapid bursts
-  // (e.g. a GIF + sidecar landing back-to-back) into one refetch.
-  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let unlisten: Unlisten | null = null;
-  onMount(() => {
-    let disposed = false;
-    void listen("capscr://capture-saved", () => {
-      if (refreshTimer) clearTimeout(refreshTimer);
-      refreshTimer = setTimeout(() => {
-        refetch();
-        refreshTimer = null;
-      }, 250);
-    })
-      .then((stopListening) => {
-        if (disposed) {
-          stopListening();
-        } else {
-          unlisten = stopListening;
-        }
-      })
-      .catch((error) => {
-        if (!disposed) showFlash("err", `history listener failed: ${error}`);
-      });
-    onCleanup(() => {
-      disposed = true;
-      if (refreshTimer) clearTimeout(refreshTimer);
-      unlisten?.();
-    });
-  });
 
   const filtered = createMemo(() => {
     const list = entries() ?? [];
@@ -503,9 +471,9 @@ export function History() {
       <div class="view-head" ref={headRef}>
         <h1>history</h1>
         <span class="lede">
-          {entries.loading
+          {loading()
             ? "reading dir..."
-            : (() => {
+            : failed() ? "history unavailable" : (() => {
                 const total = entries()?.length ?? 0;
                 const shown = filtered().length;
                 return shown === total
@@ -574,11 +542,11 @@ export function History() {
         when={entries() && entries()!.length > 0}
         fallback={
           <Show
-            when={!entries.loading}
+            when={!loading() && !failed()}
             fallback={
               <div class="empty">
                 <span class="stick" />
-                reading...
+                {loading() ? "reading..." : "history unavailable. reload to try again."}
               </div>
             }
           >

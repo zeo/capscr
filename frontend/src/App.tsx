@@ -6,6 +6,7 @@ import { api, type AppConfig, type CaptureMode, HotkeyDiagnostics, UpdateInfo } 
 import { configDirty, setConfigDirty } from "./dirty";
 import { Settings } from "./views/Settings";
 import { History } from "./views/History";
+import { createCaptureHistory } from "./captureHistory";
 import { Destinations } from "./views/Destinations";
 import { Tasks } from "./views/Tasks";
 import {
@@ -106,7 +107,6 @@ function Hub() {
   // settings is buried behind a tab click.
   const historyTab = TABS.find((t) => t.id === "history") ?? TABS[0];
   const [tab, setTab] = createSignal<Tab>(historyTab);
-  const [captures, { refetch: refetchCaptures }] = createResource(api.listCaptures);
   const [toasts, setToasts] = createSignal<Toast[]>([]);
   const [uploads, setUploads] = createSignal<UploadCard[]>([]);
   const [recording, setRecording] = createSignal(false);
@@ -169,6 +169,11 @@ function Hub() {
       setToasts((cur) => cur.filter((t) => t.id !== id));
     }, 6000));
   };
+
+  const history = createCaptureHistory(
+    () => active() === "history",
+    (message) => pushToast("history", message),
+  );
 
   const pushUpload = (url: string, deleteUrl: string | null) => {
     const id = nextId++;
@@ -266,12 +271,6 @@ function Hub() {
       // gnome); the hub is already open, this just explains why there's no
       // tray icon and how to keep reaching capscr
       await listen("capscr://tray-missing", () => setTrayMissing(true)),
-      // the hub window is reused for the whole process, so this resource loads
-      // once at first mount; refetch it when a capture lands so the statusbar
-      // count actually tracks new screenshots and recordings
-      await listen("capscr://capture-saved", () => {
-        refetchCaptures();
-      }),
       // tray "Open hub → <Tab>" fires this so the hub lands on the chosen tab
       await listen<string>("capscr://goto-tab", (e) => {
         const target = TABS.find((t) => t.id === e.payload);
@@ -852,7 +851,7 @@ function Hub() {
                     <Tasks />
                   </Match>
                   <Match when={activeId === "history"}>
-                    <History />
+                    <History {...history} />
                   </Match>
                   <Match when={activeId === "destinations"}>
                     <Destinations />
@@ -890,20 +889,20 @@ function Hub() {
             <span class="seg-v">{shortDir(config()!.output.directory)}</span>
           </button>
         </Show>
-        <Show when={captures()?.[0]}>
+        <Show when={!!history.latest()}>
           <span class="seg-sep">│</span>
           <button
             type="button"
             class="seg seg-btn"
             onClick={() =>
               void api
-                .openInExplorer(captures()![0].path)
+                .openInExplorer(history.latest()!.path)
                 .catch((e) => pushToast("err", String(e)))
             }
             title="reveal the last capture in the file manager"
           >
             <span class="seg-k">last</span>
-            <span class="seg-v">{captures()![0].filename}</span>
+            <span class="seg-v">{history.latest()!.filename}</span>
           </button>
         </Show>
         <Show when={configDirty()}>
