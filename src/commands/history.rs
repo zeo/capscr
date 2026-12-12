@@ -281,7 +281,7 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
             .ok_or_else(|| anyhow::anyhow!("gif has no frames"))??
             .into_buffer()
     } else {
-        image::open(path)?.to_rgba8()
+        image::open(path)?.into_rgba8()
     };
     let scale = (THUMB_WIDTH as f32 / frame.width() as f32).min(1.0);
     let width = ((frame.width() as f32 * scale) as u32).max(1);
