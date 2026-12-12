@@ -28,12 +28,20 @@ impl Sound {
     }
 }
 
-/// Pre-spin the XAudio2 engine on startup so the first capture cue doesn't
-/// pay the cold-start cost (engine thread spawn, mastering-voice handshake
-/// with WASAPI, source-voice allocation). Subsequent cues just queue a
-/// pre-loaded PCM buffer on an already-running source voice, so the audio
-/// path is single-digit milliseconds from `submit` to "speaker moves".
-pub fn warm_audio_subsystem() {
+// Windows keeps the output device awake with a silent loop. Do not start it
+// for muted launches. Warm in the background on the first enabled startup
+// or a later opt-in; playback can still safely race the warm-up via OnceLock.
+pub fn warm_audio_on_enable(was_enabled: bool, enabled: bool) {
+    if should_warm_audio(was_enabled, enabled) {
+        std::thread::spawn(warm_audio_subsystem);
+    }
+}
+
+fn should_warm_audio(was_enabled: bool, enabled: bool) -> bool {
+    !was_enabled && enabled
+}
+
+fn warm_audio_subsystem() {
     #[cfg(windows)]
     {
         engine::ensure_initialized();
@@ -437,5 +445,18 @@ mod engine {
             (Some(f), Some(p)) => Some((f, p)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_warm_audio;
+
+    #[test]
+    fn only_a_transition_to_enabled_prepares_cues() {
+        assert!(!should_warm_audio(false, false)); // muted launch
+        assert!(should_warm_audio(false, true)); // enabled launch or opt-in
+        assert!(!should_warm_audio(true, true)); // unrelated settings save
+        assert!(!should_warm_audio(true, false)); // mute
     }
 }

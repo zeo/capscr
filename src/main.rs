@@ -111,11 +111,7 @@ fn main() {
     let (config, startup_notices) = config::Config::load().unwrap_or_default();
     install_hdr_runtime_from_config(&config);
 
-    // pre-warm the Win32 audio subsystem in the background so the first
-    // capture cue isn't delayed by waveOut initialisation. Fire-and-forget;
-    // the actual user-triggered Sound::play won't race because it serialises
-    // through PlaySoundW.
-    std::thread::spawn(sound::warm_audio_subsystem);
+    sound::warm_audio_on_enable(false, config.post_capture.play_sound);
 
     // pre-warm D3D11 devices in the background to avoid driver wakeup delays
     // during the first screen capture.
