@@ -24,7 +24,7 @@ devtools = []
 
 [dependencies]
 # gui shell
-ceri = { git = "https://github.com/zeo/ceri", tag = "v0.1.15", default-features = false }
+ceri = { git = "https://github.com/zeo/ceri", rev = "b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923", default-features = false }
 
 # Global hotkeys (native, OS-event-driven via crossbeam channel)
 global-hotkey = "0.8"
@@ -180,7 +180,7 @@ wasapi = "0.17"
 
 
 [build-dependencies]
-ceri-build = { git = "https://github.com/zeo/ceri", tag = "v0.1.15" }
+ceri-build = { git = "https://github.com/zeo/ceri", rev = "b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923" }
 
 [dev-dependencies]
 tempfile = "3"

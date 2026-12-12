@@ -838,7 +838,7 @@ dependencies = [
 [[package]]
 name = "ceri"
 version = "0.1.15"
-source = "git+https://github.com/zeo/ceri?tag=v0.1.15#be520ba98e962f25fc9d0089ab85cf67b198f6f7"
+source = "git+https://github.com/zeo/ceri?rev=b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923#b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923"
 dependencies = [
  "arboard",
  "ceri-build",
@@ -853,12 +853,12 @@ dependencies = [
 [[package]]
 name = "ceri-build"
 version = "0.1.15"
-source = "git+https://github.com/zeo/ceri?tag=v0.1.15#be520ba98e962f25fc9d0089ab85cf67b198f6f7"
+source = "git+https://github.com/zeo/ceri?rev=b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923#b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923"
 
 [[package]]
 name = "ceri-engine"
 version = "0.1.15"
-source = "git+https://github.com/zeo/ceri?tag=v0.1.15#be520ba98e962f25fc9d0089ab85cf67b198f6f7"
+source = "git+https://github.com/zeo/ceri?rev=b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923#b1e1a8ee74cd03dbf858deb7aa2c49ffb5731923"
 dependencies = [
  "brotli-decompressor",
  "serde_json",
@@ -5258,9 +5258,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
