@@ -515,6 +515,14 @@ fn run_capture_pipeline_inner(
     // The crop now owns its pixels. Release the full desktop before waiting
     // for plugins, staging an editor file, running OCR or copying the result.
     drop(frozen_frame);
+    // These actions never write a sidecar, and plugins receive only SDR.
+    // Save-capable actions still use the config snapshot after dispatch.
+    if matches!(
+        post,
+        TaskPostAction::Annotate | TaskPostAction::CopyText | TaskPostAction::DoNothing
+    ) {
+        hdr_bitmap = None;
+    }
     let state = app_state();
 
     // honour the show_cursor toggle by painting the live cursor into the
@@ -576,6 +584,7 @@ fn run_capture_pipeline_inner(
 
     if matches!(post, TaskPostAction::OpenEditor | TaskPostAction::Prompt) {
         let config = state.config.lock().unwrap().clone();
+        let hdr_bitmap = hdr_bitmap.filter(|_| config.output.preserve_hdr);
         if let Err(e) = std::fs::create_dir_all(&config.output.directory) {
             tracing::warn!("failed to create output dir: {e}");
         }
@@ -592,9 +601,12 @@ fn run_capture_pipeline_inner(
             t0.elapsed().as_millis(),
             config.output.format
         );
+        let dimensions = image.dimensions();
+        drop(image);
         maybe_write_hdr_sidecar(&path, &hdr_bitmap, &config);
+        drop(hdr_bitmap);
         *state.last_save.lock().unwrap() = Some(path.clone());
-        notify_capture_saved(app, sized_save(&path, Some(image.dimensions())));
+        notify_capture_saved(app, sized_save(&path, Some(dimensions)));
         open_editor_window(app, &path.to_string_lossy());
         Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
         if config.ui.show_notifications {
@@ -623,6 +635,7 @@ fn run_capture_pipeline_inner(
             crate::config::ImageFormat::Png,
             config.output.quality,
         )?;
+        drop(image);
         open_editor_window(app, &path.to_string_lossy());
         Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
         if config.ui.show_notifications {
@@ -636,6 +649,7 @@ fn run_capture_pipeline_inner(
         // without saving a file
         let config = state.config.lock().unwrap().clone();
         let text = ocr_capture(&image)?;
+        drop(image);
         let trimmed = text.trim();
         if trimmed.is_empty() {
             if config.ui.show_notifications {
@@ -1135,6 +1149,7 @@ fn run_post_action(
             Ok(history_path)
         }
         TaskPostAction::DoNothing => {
+            drop(image);
             Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
             if config.ui.show_notifications {
                 let _ = show_notification("Capture complete", "Screenshot taken successfully.");
