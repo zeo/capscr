@@ -653,7 +653,7 @@ fn run_capture_pipeline_inner(
         return Ok(());
     }
 
-    let result = run_post_action(app, state, image.clone(), hdr_bitmap, post, upload_target);
+    let result = run_post_action(app, state, image, hdr_bitmap, post, upload_target);
     result.map(|_| ())
 }
 
@@ -906,6 +906,41 @@ impl Drop for PendingFileMutation {
     }
 }
 
+// The worker needs the SDR pixels only through the main encode. Return
+// just the dimensions: post-save hooks and a possible clipboard wait
+// should retain neither the worker's image nor its raw HDR sidecar.
+fn save_worker_image(
+    image: Arc<RgbaImage>,
+    path: &std::path::Path,
+    hdr: Option<crate::capture::HdrBitmap>,
+    config: &Config,
+) -> anyhow::Result<(u32, u32)> {
+    let dimensions = image.dimensions();
+    save_image(&image, path, config.output.format, config.output.quality)?;
+    drop(image);
+    maybe_write_hdr_sidecar(path, &hdr, config);
+    Ok(dimensions)
+}
+
+#[test]
+fn save_worker_keeps_only_the_callers_independent_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.png");
+    let config = Config::default();
+    let image = Arc::new(RgbaImage::from_pixel(3, 5, image::Rgba([1, 2, 3, 4])));
+    let dimensions = save_worker_image(image.clone(), &path, None, &config).unwrap();
+    assert_eq!(dimensions, (3, 5));
+    assert_eq!(Arc::strong_count(&image), 1);
+    assert_eq!(image::open(&path).unwrap().into_rgba8(), *image);
+
+    // A directory cannot be overwritten by the PNG encoder.
+    let bad_path = dir.path().join("busy.png");
+    std::fs::create_dir(&bad_path).unwrap();
+    let weak = Arc::downgrade(&image);
+    assert!(save_worker_image(image, &bad_path, None, &config).is_err());
+    assert!(weak.upgrade().is_none());
+}
+
 // returns Some(path) when a fresh file was written by this call
 // callers use it to tie the HDR sidecar to the right basename because
 // state.last_save may refer to an earlier clipboard-only capture
@@ -939,24 +974,18 @@ fn run_post_action(
         let path = get_unique_filepath(&config.output_path());
 
         let path_clone = path.clone();
-        let format = config.output.format;
-        let quality = config.output.quality;
         let config_clone = config.clone();
         std::thread::spawn(move || {
             let _pending_write = pending_write;
             let t0 = std::time::Instant::now();
-            match save_image(&img, &path_clone, format, quality) {
-                Ok(()) => {
-                    maybe_write_hdr_sidecar(&path_clone, &hdr, &config_clone);
+            match save_worker_image(img, &path_clone, hdr, &config_clone) {
+                Ok(dimensions) => {
                     *app_state().last_save.lock().unwrap() = Some(path_clone.clone());
                     tracing::info!(
                         "Background save completed in {}ms",
                         t0.elapsed().as_millis()
                     );
-                    notify_capture_saved(
-                        &app_handle,
-                        sized_save(&path_clone, Some(img.dimensions())),
-                    );
+                    notify_capture_saved(&app_handle, sized_save(&path_clone, Some(dimensions)));
                     on_saved(&path_clone);
                 }
                 Err(e) => {
@@ -997,25 +1026,22 @@ fn run_post_action(
         let path = get_unique_filepath(&history_dir.join(config.generate_filename()));
 
         let path_clone = path.clone();
-        let format = config.output.format;
-        let quality = config.output.quality;
         let config_clone = config.clone();
         std::thread::spawn(move || {
             let _pending_write = pending_write;
             let t0 = std::time::Instant::now();
-            if let Err(e) = save_image(&img, &path_clone, format, quality) {
-                tracing::error!("Background save_image to history failed: {e:#}");
-                let _ = std::fs::remove_file(&path_clone);
-            } else {
-                maybe_write_hdr_sidecar(&path_clone, &hdr, &config_clone);
-                tracing::info!(
-                    "Background save to history completed in {}ms",
-                    t0.elapsed().as_millis()
-                );
-                notify_capture_saved(
-                    &app_handle,
-                    sized_save(&path_clone, Some(img.dimensions())),
-                );
+            match save_worker_image(img, &path_clone, hdr, &config_clone) {
+                Ok(dimensions) => {
+                    tracing::info!(
+                        "Background save to history completed in {}ms",
+                        t0.elapsed().as_millis()
+                    );
+                    notify_capture_saved(&app_handle, sized_save(&path_clone, Some(dimensions)));
+                }
+                Err(e) => {
+                    tracing::error!("Background save_image to history failed: {e:#}");
+                    let _ = std::fs::remove_file(&path_clone);
+                }
             }
         });
         Some(path)
@@ -1038,7 +1064,7 @@ fn run_post_action(
             let play = config.post_capture.play_sound;
             let show = config.ui.show_notifications;
             let path = do_save_async(
-                image.clone(),
+                image,
                 hdr_bitmap,
                 app.clone(),
                 Box::new(move |path| {
@@ -1053,6 +1079,7 @@ fn run_post_action(
         TaskPostAction::Clipboard => {
             let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
             let clipboard_ok = do_clipboard().is_ok();
+            drop(image);
             Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
             if config.ui.show_notifications {
                 let title = if clipboard_ok {
@@ -1091,12 +1118,15 @@ fn run_post_action(
                     }
                 }),
             );
-            let _ = clip_tx.send(do_clipboard().is_ok());
+            let clipboard_ok = do_clipboard().is_ok();
+            drop(image);
+            let _ = clip_tx.send(clipboard_ok);
             Ok(Some(path?))
         }
         TaskPostAction::Upload => {
             let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
             let (result, destination) = do_upload()?;
+            drop(image);
             finish_upload(app, &config, &result, destination, history_path.as_deref());
             Sound::Upload.play_if_enabled(config.post_capture.play_sound);
             if config.ui.show_notifications {
