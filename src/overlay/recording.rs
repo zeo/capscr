@@ -517,7 +517,8 @@ pub mod windows_impl {
             *OVERLAY_HWND.lock().unwrap() = Some(hwnd.0 as isize);
             let _ = ShowWindow(hwnd, SW_SHOWNA);
             let _ = SetForegroundWindow(hwnd);
-            let _ = SetTimer(Some(hwnd), FLASH_TIMER_ID, FLASH_INTERVAL_MS, None);
+            // Recording can begin before OVERLAY_HWND receives its handle.
+            sync_flash_timer(hwnd);
 
             let mut msg = MSG::default();
             while RUNNING.load(Ordering::SeqCst) && !STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -537,6 +538,14 @@ pub mod windows_impl {
 
     fn mode() -> u8 {
         MODE.load(Ordering::SeqCst)
+    }
+
+    unsafe fn sync_flash_timer(hwnd: HWND) {
+        if mode() == FrameMode::Recording as u8 {
+            let _ = SetTimer(Some(hwnd), FLASH_TIMER_ID, FLASH_INTERVAL_MS, None);
+        } else {
+            KillTimer(Some(hwnd), FLASH_TIMER_ID).ok();
+        }
     }
 
     unsafe fn paint(hwnd: HWND) {
@@ -627,6 +636,7 @@ pub mod windows_impl {
                 LRESULT(0)
             }
             WM_SET_MODE => {
+                sync_flash_timer(hwnd);
                 FLASH_STATE.store(true, Ordering::SeqCst);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
