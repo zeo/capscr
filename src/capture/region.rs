@@ -140,8 +140,6 @@ impl Capture for RegionCapture {
             return Err(anyhow!("Invalid region dimensions"));
         }
 
-        let cropped =
-            image::imageops::crop_imm(&combined, img_x, img_y, crop_width, crop_height).to_image();
-        Ok(cropped)
+        Ok(super::crop_rgba(&combined, img_x, img_y, crop_width, crop_height))
     }
 }

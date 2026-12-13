@@ -132,21 +132,7 @@ pub(crate) fn compose_region(
         {
             frame
         } else {
-            // Crop the packed RGBA rows without a pixel-by-pixel copy.
-            use image::GenericImageView;
-
-            let width = source_width.min(frame.width().saturating_sub(source_x));
-            let height = source_height.min(frame.height().saturating_sub(source_y));
-            let mut crop = frame.buffer_with_dimensions(width, height);
-            if width > 0 && height > 0 {
-                let stride = frame.width() as usize * 4;
-                let start = source_y as usize * stride + source_x as usize * 4;
-                for (i, row) in crop.as_mut().chunks_exact_mut(width as usize * 4).enumerate() {
-                    let offset = start + i * stride;
-                    row.copy_from_slice(&frame.as_raw()[offset..offset + row.len()]);
-                }
-            }
-            crop
+            crop_rgba(&frame, source_x, source_y, source_width, source_height)
         };
         let destination_width = ((x1 - x0) as f64 * target_scale_x).round() as u32;
         let destination_height = ((y1 - y0) as f64 * target_scale_y).round() as u32;
@@ -318,6 +304,29 @@ use image::RgbaImage;
 
 pub trait Capture {
     fn capture(&self) -> Result<RgbaImage>;
+}
+
+// Match crop_imm(...).to_image(), including edge clipping and color space,
+// but copy packed RGBA rows instead of reading and writing individual pixels.
+pub(crate) fn crop_rgba(frame: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> RgbaImage {
+    use image::GenericImageView;
+
+    let width = width.min(frame.width().saturating_sub(x));
+    let height = height.min(frame.height().saturating_sub(y));
+    // Single-column crops are faster with the original pixel loop.
+    if width == 1 {
+        return image::imageops::crop_imm(frame, x, y, width, height).to_image();
+    }
+    let mut crop = frame.buffer_with_dimensions(width, height);
+    if width > 0 && height > 0 {
+        let stride = frame.width() as usize * 4;
+        let start = y as usize * stride + x as usize * 4;
+        for (i, row) in crop.as_mut().chunks_exact_mut(width as usize * 4).enumerate() {
+            let offset = start + i * stride;
+            row.copy_from_slice(&frame.as_raw()[offset..offset + row.len()]);
+        }
+    }
+    crop
 }
 
 // Rotate a freshly-captured monitor image to match the orientation Windows
@@ -1155,6 +1164,27 @@ pub fn capture_one_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_crop_preserves_pixels_color_space_and_clipping() {
+        let mut frame = RgbaImage::from_fn(11, 7, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x * y) as u8])
+        });
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        for (x, y, w, h) in [
+            (0, 0, 11, 7),
+            (3, 2, 5, 3),
+            (10, 6, u32::MAX, u32::MAX),
+            (u32::MAX, 1, 2, 4),
+            (2, 7, 4, 0),
+        ] {
+            let expected = image::imageops::crop_imm(&frame, x, y, w, h).to_image();
+            let crop = crop_rgba(&frame, x, y, w, h);
+            assert_eq!(crop.dimensions(), expected.dimensions());
+            assert_eq!(crop.color_space(), expected.color_space());
+            assert_eq!(crop.as_raw(), expected.as_raw());
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -783,7 +783,7 @@ fn crop_frozen(
         .saturating_sub(top.abs_diff(y))
         .min(frozen.height().saturating_sub(img_y));
     (w > 0 && h > 0).then(|| {
-        let crop = image::imageops::crop_imm(frozen, img_x, img_y, w, h).to_image();
+        let crop = crate::capture::crop_rgba(frozen, img_x, img_y, w, h);
         (crop, (left, top))
     })
 }
