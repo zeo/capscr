@@ -1196,8 +1196,9 @@ fn spawn_hotkey_thread(
             hotkeys::set_advanced_input(advanced);
             hotkeys::portal_linux::start(app.clone());
         }
-        for task in &initial_tasks {
-            hm.try_register_labeled(task.id.clone(), &task.hotkey, &task.name);
+        // Consume the startup snapshot before this worker parks on reloads.
+        for task in initial_tasks {
+            hm.try_register_labeled(task.id, &task.hotkey, &task.name);
         }
         hm.flush_to_hook();
         #[cfg(target_os = "linux")]
@@ -1225,13 +1226,15 @@ fn spawn_hotkey_thread(
             let _ = clipboard::show_notification("capscr: hotkey conflicts", &summary);
         }
 
+        drop(startup_errors);
+
         // reload loop: hotkey re-registration is driven by the Reload command
         // channel, which is sent on config save, tray toggle, and any other
         // path that mutates the binding set.
         while let Ok(HotkeyCommand::Reload { tasks }) = rx.recv() {
             hm.unregister_all();
-            for task in &tasks {
-                hm.try_register_labeled(task.id.clone(), &task.hotkey, &task.name);
+            for task in tasks {
+                hm.try_register_labeled(task.id, &task.hotkey, &task.name);
             }
             hm.flush_to_hook();
             let errs = hm.take_errors();
