@@ -344,7 +344,13 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
     let scale = (THUMB_WIDTH as f32 / frame.width() as f32).min(1.0);
     let width = ((frame.width() as f32 * scale) as u32).max(1);
     let height = ((frame.height() as f32 * scale) as u32).max(1);
-    let small = image::imageops::thumbnail(&frame, width, height);
+    // A small crop already has the desired pixels. Keep the sampler for
+    // extreme heights where adjacent row indices are no longer exact in f32.
+    let small = if frame.dimensions() == (width, height) && height <= 1 << f32::MANTISSA_DIGITS {
+        frame
+    } else {
+        image::imageops::thumbnail(&frame, width, height)
+    };
     let rgb = image::DynamicImage::ImageRgba8(small).to_rgb8();
     // atomic-ish: encode to a temp name then rename, so a torn write never
     // caches as a valid thumb
@@ -494,6 +500,32 @@ mod history_scan_tests {
 #[cfg(test)]
 mod thumbnail_request_tests {
     use super::*;
+
+    #[test]
+    fn small_crop_thumbnail_matches_rgba_sampler_at_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("thumbs");
+        let expected = dir.path().join("expected.jpg");
+        for width in [1, 479, 480, 481] {
+            let path = dir.path().join(format!("{width}.png"));
+            let crop = RgbaImage::from_fn(width, 37, |x, y| {
+                image::Rgba([x as u8, (y * 7) as u8, 201, (x ^ y) as u8])
+            });
+            crop.save(&path).unwrap();
+            let size = if width > 480 { (480, 36) } else { (width, 37) };
+            let sampled = image::imageops::thumbnail(&crop, size.0, size.1);
+            image::DynamicImage::ImageRgba8(sampled)
+                .to_rgb8()
+                .save(&expected)
+                .unwrap();
+
+            let thumbnail = thumbnail_for(&cache, &path).unwrap();
+            assert_eq!(
+                std::fs::read(thumbnail).unwrap(),
+                std::fs::read(&expected).unwrap()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn same_path_reuses_the_active_thumbnail_job() {
