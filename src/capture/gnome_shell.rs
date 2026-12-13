@@ -59,7 +59,7 @@ pub fn capture_window(id: u64) -> Result<RgbaImage> {
     let _ = std::fs::remove_file(&path);
     Ok(loaded
         .with_context(|| format!("companion capture unreadable at {path}"))?
-        .to_rgba8())
+        .into_rgba8())
 }
 
 // keep-above plus placement for a capscr window carrying `title_token` in

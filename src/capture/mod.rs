@@ -569,6 +569,16 @@ fn wayland_grab_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
 #[cfg(target_os = "linux")]
 pub(crate) use wayland_chain::RecordingSource;
 
+// Libwayshot composites into RGBA8 for region grabs, including every
+// recording frame. Transfer those pixels instead of cloning them. Rewrap
+// the raw buffer as before so the screencopy color metadata stays the same.
+#[cfg(target_os = "linux")]
+fn screencopy_rgba(img: image::DynamicImage) -> Result<RgbaImage> {
+    let rgba = img.into_rgba8();
+    RgbaImage::from_raw(rgba.width(), rgba.height(), rgba.into_vec())
+        .ok_or_else(|| anyhow::anyhow!("screencopy buffer size mismatch"))
+}
+
 #[cfg(target_os = "linux")]
 fn wlroots_grab(monitor: &MonitorInfo) -> Result<RgbaImage> {
     use libwayshot_xcap::region::{LogicalRegion, Position, Region, Size};
@@ -585,11 +595,7 @@ fn wlroots_grab(monitor: &MonitorInfo) -> Result<RgbaImage> {
             },
         },
     };
-    // libwayshot is on image 0.24; rewrap the raw bytes into our image 0.25
-    let img = conn.screenshot(region, include_cursor())?;
-    let rgba = img.to_rgba8();
-    RgbaImage::from_raw(rgba.width(), rgba.height(), rgba.into_vec())
-        .ok_or_else(|| anyhow::anyhow!("screencopy buffer size mismatch"))
+    screencopy_rgba(conn.screenshot(region, include_cursor())?)
 }
 
 // freeze one output at native resolution for the selector. same source
@@ -613,10 +619,7 @@ fn wlroots_freeze_output(name: &str) -> Result<RgbaImage> {
         .find(|output| output.name == name)
         .ok_or_else(|| anyhow::anyhow!("wayland output {name} disappeared"))?;
     let transform = output.transform;
-    let img = conn.screenshot_single_output(output, include_cursor())?;
-    let rgba = img.to_rgba8();
-    let frame = RgbaImage::from_raw(rgba.width(), rgba.height(), rgba.into_vec())
-        .ok_or_else(|| anyhow::anyhow!("screencopy buffer size mismatch"))?;
+    let frame = screencopy_rgba(conn.screenshot_single_output(output, include_cursor())?)?;
     Ok(apply_output_transform(frame, transform))
 }
 
@@ -1058,6 +1061,24 @@ pub fn capture_one_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn screencopy_reuses_rgba_and_converts_rgb() {
+        let mut frame = RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 4]));
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        let ptr = frame.as_raw().as_ptr();
+        let out = screencopy_rgba(frame.into()).unwrap();
+        assert_eq!(out.as_raw().as_ptr(), ptr);
+        assert_eq!(out.dimensions(), (3, 2));
+        assert_eq!(out.color_space(), image::metadata::Cicp::SRGB);
+        assert!(out.pixels().all(|p| p.0 == [1, 2, 3, 4]));
+
+        let rgb = image::RgbImage::from_pixel(2, 3, image::Rgb([17, 18, 19]));
+        let out = screencopy_rgba(rgb.into()).unwrap();
+        assert_eq!(out.dimensions(), (2, 3));
+        assert!(out.pixels().all(|p| p.0 == [17, 18, 19, 255]));
+    }
 
     #[test]
     fn hidpi_grab_is_scaled_to_the_logical_monitor_size() {

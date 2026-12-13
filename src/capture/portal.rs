@@ -122,7 +122,7 @@ fn screenshot_request(interactive: bool) -> Result<RgbaImage> {
     let path = url::Url::parse(&uri)?
         .to_file_path()
         .map_err(|_| anyhow!("portal uri is not a local file: {uri}"))?;
-    let img = image::open(&path)?.to_rgba8();
+    let img = image::open(&path)?.into_rgba8();
     // the portal writes a one-off file (typically under ~/Pictures); it's
     // ours to clean up once the pixels are in memory
     let _ = std::fs::remove_file(&path);

@@ -298,10 +298,7 @@ impl RecordingSource {
                         size: Size { width, height },
                     },
                 };
-                let img = conn.screenshot(region, cursor)?;
-                let rgba = img.to_rgba8();
-                RgbaImage::from_raw(rgba.width(), rgba.height(), rgba.into_vec())
-                    .ok_or_else(|| anyhow!("screencopy buffer size mismatch"))
+                super::screencopy_rgba(conn.screenshot(region, cursor)?)
             }
         }
     }
