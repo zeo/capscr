@@ -111,7 +111,9 @@ fn main() {
     let (config, startup_notices) = config::Config::load().unwrap_or_default();
     install_hdr_runtime_from_config(&config);
 
-    sound::warm_audio_on_enable(false, config.post_capture.play_sound);
+    if let Some(worker) = sound::audio_change(false, config.post_capture.play_sound) {
+        std::thread::spawn(worker);
+    }
 
     // pre-warm D3D11 devices in the background to avoid driver wakeup delays
     // during the first screen capture.

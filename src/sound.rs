@@ -28,27 +28,25 @@ impl Sound {
     }
 }
 
-// Windows keeps the output device awake with a silent loop. Do not start it
-// for muted launches. Warm in the background on the first enabled startup
-// or a later opt-in; playback can still safely race the warm-up via OnceLock.
-pub fn warm_audio_on_enable(was_enabled: bool, enabled: bool) {
-    if should_warm_audio(was_enabled, enabled) {
-        std::thread::spawn(warm_audio_subsystem);
+// Publish in settings-save order, then spawn the returned work outside the
+// config lock. Windows also needs the falling edge: while enabled a silent
+// loop keeps the output device awake for low-latency cues.
+pub fn audio_change(was_enabled: bool, enabled: bool) -> Option<fn()> {
+    if was_enabled == enabled {
+        return None;
     }
-}
-
-fn should_warm_audio(was_enabled: bool, enabled: bool) -> bool {
-    !was_enabled && enabled
-}
-
-fn warm_audio_subsystem() {
     #[cfg(windows)]
     {
-        engine::ensure_initialized();
+        engine::set_enabled(enabled);
+        Some(engine::refresh)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     {
-        linux_player::warm();
+        #[cfg(target_os = "linux")]
+        if enabled {
+            return Some(linux_player::warm);
+        }
+        None
     }
 }
 
@@ -130,7 +128,8 @@ mod linux_player {
 #[cfg(windows)]
 mod engine {
     use super::Sound;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock, RwLock};
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE};
     use windows::Win32::Media::Audio::XAudio2::{
         IXAudio2, IXAudio2MasteringVoice, IXAudio2SourceVoice, IXAudio2VoiceCallback,
@@ -151,7 +150,7 @@ mod engine {
     }
 
     struct Engine {
-        _xaudio2: IXAudio2,
+        xaudio2: IXAudio2,
         _mastering_voice: IXAudio2MasteringVoice,
         screenshot: Mutex<PreparedSound>,
         upload: Mutex<PreparedSound>,
@@ -172,7 +171,99 @@ mod engine {
 
     static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
 
-    pub fn ensure_initialized() {
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    // Serialise settings workers, not normal playback. The voices and their
+    // permanent buffers stay alive across StopEngine/StartEngine.
+    static PAUSED: RwLock<bool> = RwLock::new(false);
+
+    pub fn set_enabled(enabled: bool) {
+        ENABLED.store(enabled, Ordering::Release);
+    }
+
+    pub fn refresh() {
+        if refresh_once() {
+            // StopEngine freezes queued buffers, which would otherwise replay
+            // on unmute. Let the existing cues finish as before, then recheck
+            // once. Both bundled sounds are shorter than 300 ms.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            refresh_once();
+        }
+    }
+
+    // True only when a mute has to wait for an in-flight cue. A stale
+    // worker always follows the latest committed preference.
+    fn refresh_once() -> bool {
+        let mut paused = PAUSED.write().unwrap();
+        if ENABLED.load(Ordering::Acquire) {
+            ensure_initialized();
+        }
+        let Some(Some(engine)) = ENGINE.get() else {
+            return false;
+        };
+        // Recheck after the potentially slow device startup. Exclusive access
+        // prevents a submission between the last queue check and StopEngine.
+        match action(ENABLED.load(Ordering::Acquire), *paused, || {
+            engine.screenshot.lock().unwrap().queued() || engine.upload.lock().unwrap().queued()
+        }) {
+            Action::Wait => return true,
+            Action::Pause => {
+                unsafe { engine.xaudio2.StopEngine() };
+                *paused = true;
+            }
+            Action::Resume => match unsafe { engine.xaudio2.StartEngine() } {
+                Ok(()) => *paused = false,
+                Err(err) => tracing::warn!("could not resume audio: {err}"),
+            },
+            Action::None => {}
+        }
+        false
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Action {
+        None,
+        Wait,
+        Pause,
+        Resume,
+    }
+
+    fn action(enabled: bool, paused: bool, queued: impl FnOnce() -> bool) -> Action {
+        match (enabled, paused) {
+            (true, true) => Action::Resume,
+            (false, false) if queued() => Action::Wait,
+            (false, false) => Action::Pause,
+            _ => Action::None,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn drain_before_pause_and_ignore_late_mute_after_reenable() {
+        assert_eq!(action(false, false, || true), Action::Wait);
+        assert_eq!(action(true, false, || unreachable!()), Action::None);
+        assert_eq!(action(false, false, || false), Action::Pause);
+        assert_eq!(action(false, true, || unreachable!()), Action::None);
+        assert_eq!(action(true, true, || unreachable!()), Action::Resume);
+    }
+
+    impl PreparedSound {
+        fn queued(&self) -> bool {
+            let mut state = XAUDIO2_VOICE_STATE::default();
+            unsafe { self.voice.GetState(&mut state, 0) };
+            state.BuffersQueued > 0
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn bundled_cues_fit_the_drain_window() {
+        for bytes in [super::SCREENSHOT_WAV, super::UPLOAD_WAV] {
+            let (fmt, pcm) = parse_wav(bytes).unwrap();
+            assert!(pcm.len() * 2 < fmt.nAvgBytesPerSec as usize);
+        }
+    }
+
+    fn ensure_initialized() {
         ENGINE.get_or_init(|| {
             let started = std::time::Instant::now();
             let result = init();
@@ -189,7 +280,21 @@ mod engine {
 
     pub fn play(sound: Sound) {
         let start = std::time::Instant::now();
-        ensure_initialized();
+        // An older upload or capture may still have the pre-mute config.
+        if !ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        // Keep the normal screenshot and upload paths concurrent, but do
+        // not queue into a paused mixer even if a hotkey beats the worker.
+        let mut paused = PAUSED.read().unwrap();
+        if *paused || ENGINE.get().is_none() {
+            drop(paused);
+            refresh_once();
+            paused = PAUSED.read().unwrap();
+            if *paused {
+                return;
+            }
+        }
         let Some(Some(engine)) = ENGINE.get() else {
             tracing::warn!("xaudio2 engine not initialized; dropping sound {sound:?}");
             return;
@@ -199,16 +304,14 @@ mod engine {
             Sound::Upload => &engine.upload,
         };
         let prepared = match prepared_lock.lock() {
-            Ok(g) => g,
-            Err(_) => return,
+            Ok(g) if ENABLED.load(Ordering::Acquire) => g,
+            _ => return,
         };
 
         // pessimistic: if a previous fire is still in flight, drop this
         // trigger rather than queueing. matches the prior behavior and
         // prevents back-to-back hotkey hammering from stuttering audio.
-        let mut state = XAUDIO2_VOICE_STATE::default();
-        unsafe { prepared.voice.GetState(&mut state, 0) };
-        if state.BuffersQueued > 0 {
+        if prepared.queued() {
             return;
         }
 
@@ -338,7 +441,7 @@ mod engine {
             }
 
             Some(Engine {
-                _xaudio2: xaudio2,
+                xaudio2,
                 _mastering_voice: mastering_voice,
                 screenshot: Mutex::new(PreparedSound {
                     pcm: screenshot_pcm,
@@ -450,13 +553,9 @@ mod engine {
 
 #[cfg(test)]
 mod tests {
-    use super::should_warm_audio;
-
     #[test]
-    fn only_a_transition_to_enabled_prepares_cues() {
-        assert!(!should_warm_audio(false, false)); // muted launch
-        assert!(should_warm_audio(false, true)); // enabled launch or opt-in
-        assert!(!should_warm_audio(true, true)); // unrelated settings save
-        assert!(!should_warm_audio(true, false)); // mute
+    fn unchanged_settings_do_not_touch_audio() {
+        assert!(super::audio_change(false, false).is_none());
+        assert!(super::audio_change(true, true).is_none());
     }
 }

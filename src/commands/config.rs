@@ -66,7 +66,7 @@ pub fn is_hdr_capture(path: String) -> bool {
 }
 
 pub fn set_config(mut config: Config, app: AppHandle, state: &AppState) -> Result<Config, String> {
-    let sounds_were_enabled = {
+    let audio_worker = {
         let mut stored = state.config.lock().unwrap();
         // encrypted references are backend-owned and never accepted from ipc
         let retired_secrets = bind_backend_secret_references(&mut config, &stored);
@@ -99,11 +99,16 @@ pub fn set_config(mut config: Config, app: AppHandle, state: &AppState) -> Resul
                 Ok(())
             },
         )?;
-        let sounds_were_enabled = stored.post_capture.play_sound;
+        let worker = crate::sound::audio_change(
+            stored.post_capture.play_sound,
+            config.post_capture.play_sound,
+        );
         *stored = config.clone();
-        sounds_were_enabled
+        worker
     };
-    crate::sound::warm_audio_on_enable(sounds_were_enabled, config.post_capture.play_sound);
+    if let Some(worker) = audio_worker {
+        std::thread::spawn(worker);
+    }
     crate::install_hdr_runtime_from_config(&config);
     // respect the tray's Disable-hotkeys toggle: when off, reload with an
     // empty task list so the new config doesn't silently re-register hotkeys
