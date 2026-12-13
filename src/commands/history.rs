@@ -233,9 +233,11 @@ pub fn copy_capture_to_clipboard(path: String, state: &AppState) -> Result<(), S
 /// files outside the asset-protocol scope render blank; a cached first-frame
 /// jpeg in the app cache dir solves both. keyed by path + size + mtime.
 pub async fn history_thumbnail(path: String, state: &AppState) -> Result<String, String> {
-    let config = state.config.lock().unwrap().clone();
+    // Snapshot only the root needed by the guard, once per tile. Release
+    // the config lock before any filesystem work.
+    let output = state.config.lock().unwrap().output.directory.clone();
     let canonical = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
-    if !is_path_allowed(&canonical, &config) {
+    if !is_path_allowed_with_output(&canonical, output) {
         return Err("Path is outside the allowed directories".into());
     }
     let cache_dir = app_cache_dir()

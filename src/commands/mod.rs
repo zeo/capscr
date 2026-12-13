@@ -87,9 +87,11 @@ pub struct UploadSummary {
 }
 
 pub(crate) fn is_path_allowed(canonical: &std::path::Path, config: &Config) -> bool {
-    let roots: Vec<PathBuf> = std::iter::once(config.output.directory.clone())
-        .chain(history_dir())
-        .collect();
+    is_path_allowed_with_output(canonical, config.output.directory.clone())
+}
+
+fn is_path_allowed_with_output(canonical: &std::path::Path, output: PathBuf) -> bool {
+    let roots: Vec<PathBuf> = std::iter::once(output).chain(history_dir()).collect();
     is_path_within(canonical, &roots)
 }
 
