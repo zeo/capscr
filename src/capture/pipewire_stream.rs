@@ -76,9 +76,9 @@ impl PipeWireFrameStream {
                 Some(_) => FRESH_FRAME_WAIT,
                 None => FIRST_FRAME_TIMEOUT,
             };
-        let (frame, stamp) =
-            wait_for_frame(&self.latest, &self.ended, self.last_consumed, deadline)?;
-        self.last_consumed = Some(stamp);
+        let ready = wait_for_frame(&self.latest, &self.ended, self.last_consumed, deadline)?;
+        self.last_consumed = Some(ready.stamp);
+        let frame = &ready.image;
 
         let (size_w, size_h) = self.stream.size;
         if size_w <= 0 || size_h <= 0 {
@@ -96,7 +96,7 @@ impl PipeWireFrameStream {
         if src_w == 0 || src_h == 0 {
             bail!("capture region lies outside the shared monitor");
         }
-        Ok(image::imageops::crop_imm(&frame, src_x, src_y, src_w, src_h).to_image())
+        Ok(super::crop_rgba(frame, src_x, src_y, src_w, src_h))
     }
 
     pub fn ended(&self) -> bool {
@@ -104,24 +104,49 @@ impl PipeWireFrameStream {
     }
 }
 
+// grab(&mut self) is the only reader. Take the frame out while cropping
+// so the producer can publish without waiting for a full monitor copy.
+#[derive(Debug)]
+struct ReadyFrame<'a> {
+    image: RgbaImage,
+    stamp: Instant,
+    slot: &'a FrameSlot,
+}
+
+impl Drop for ReadyFrame<'_> {
+    fn drop(&mut self) {
+        // Static screens may never send another frame. Restore this one,
+        // even on crop errors, but never overwrite a newer publication.
+        let Ok(mut latest) = self.slot.lock() else {
+            return;
+        };
+        if latest.is_none() {
+            *latest = Some((std::mem::take(&mut self.image), self.stamp));
+        }
+    }
+}
+
 // a fresh frame, or the last one again once the deadline passes on a static screen
-fn wait_for_frame(
-    slot: &FrameSlot,
+fn wait_for_frame<'a>(
+    slot: &'a FrameSlot,
     ended: &AtomicBool,
     last_consumed: Option<Instant>,
     deadline: Instant,
-) -> Result<(RgbaImage, Instant)> {
+) -> Result<ReadyFrame<'a>> {
     loop {
         if ended.load(Ordering::SeqCst) {
             bail!("screencast ended");
         }
-        match slot.lock().unwrap().as_ref() {
-            Some((frame, stamp)) if Some(*stamp) != last_consumed || Instant::now() >= deadline => {
-                return Ok((frame.clone(), *stamp));
+        let mut latest = slot.lock().unwrap();
+        match latest.as_ref() {
+            Some((_, stamp)) if Some(*stamp) != last_consumed || Instant::now() >= deadline => {
+                let (image, stamp) = latest.take().unwrap();
+                return Ok(ReadyFrame { image, stamp, slot });
             }
             None if Instant::now() >= deadline => bail!("screencast delivered no frames"),
             _ => {}
         }
+        drop(latest);
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -610,6 +635,51 @@ mod tests {
     }
 
     #[test]
+    fn a_static_frame_returns_to_the_slot_without_copying_pixels() {
+        let (slot, stamp) = slot_with_frame();
+        let ended = AtomicBool::new(false);
+        let pixels = slot.lock().unwrap().as_ref().unwrap().0.as_raw().as_ptr();
+        let ready = wait_for_frame(&slot, &ended, None, Instant::now()).unwrap();
+        assert_eq!(ready.image.as_raw().as_ptr(), pixels);
+        assert!(slot.try_lock().unwrap().is_none());
+        drop(ready);
+        let latest = slot.lock().unwrap();
+        let (frame, served) = latest.as_ref().unwrap();
+        assert_eq!(frame.as_raw().as_ptr(), pixels);
+        assert_eq!(*served, stamp);
+    }
+
+    #[test]
+    fn a_slow_reader_does_not_restore_over_a_new_frame() {
+        let (slot, _) = slot_with_frame();
+        let ended = AtomicBool::new(false);
+        let ready = wait_for_frame(&slot, &ended, None, Instant::now()).unwrap();
+        let stamp = Instant::now();
+        *slot.try_lock().unwrap() = Some((RgbaImage::new(3, 5), stamp));
+        assert_eq!(ready.image.dimensions(), (2, 2));
+        drop(ready);
+        let latest = slot.lock().unwrap();
+        let (frame, served) = latest.as_ref().unwrap();
+        assert_eq!(frame.dimensions(), (3, 5));
+        assert_eq!(*served, stamp);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn a_poisoned_slot_is_left_alone_on_drop() {
+        let (slot, _) = slot_with_frame();
+        let ended = AtomicBool::new(false);
+        let ready = wait_for_frame(&slot, &ended, None, Instant::now()).unwrap();
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = slot.lock().unwrap();
+            panic!("poison the test slot");
+        });
+        assert!(poisoned.is_err());
+        drop(ready);
+        assert!(slot.lock().unwrap_err().into_inner().is_none());
+    }
+
+    #[test]
     fn an_ended_stream_stops_the_wait_early() {
         let (slot, stamp) = slot_with_frame();
         let ended = Arc::new(AtomicBool::new(false));
@@ -634,8 +704,8 @@ mod tests {
         let (slot, stamp) = slot_with_frame();
         let ended = AtomicBool::new(false);
         let deadline = Instant::now() + Duration::from_millis(20);
-        let (_, served) = wait_for_frame(&slot, &ended, Some(stamp), deadline).unwrap();
-        assert_eq!(served, stamp);
+        let served = wait_for_frame(&slot, &ended, Some(stamp), deadline).unwrap();
+        assert_eq!(served.stamp, stamp);
     }
 
     #[test]
