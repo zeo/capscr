@@ -112,7 +112,9 @@ pub(crate) fn compose_region(
     let target_scale_y = pieces.iter().map(|piece| piece.4).fold(1.0f64, f64::max);
     let target_width = (region.width as f64 * target_scale_x).round().max(1.0) as u32;
     let target_height = (region.height as f64 * target_scale_y).round().max(1.0) as u32;
-    let mut captured = RgbaImage::new(target_width, target_height);
+    let single = pieces.len() == 1;
+    let canvas = || RgbaImage::new(target_width, target_height);
+    let mut captured = None;
 
     for (monitor, frame, (x0, y0, x1, y1), scale_x, scale_y) in pieces {
         let source_x = ((x0 - monitor.x) as f64 * scale_x).round() as u32;
@@ -124,14 +126,28 @@ pub(crate) fn compose_region(
         if source_width == 0 || source_height == 0 {
             continue;
         }
-        let piece = image::imageops::crop_imm(
-            &frame,
-            source_x,
-            source_y,
-            source_width.min(frame.width().saturating_sub(source_x)),
-            source_height.min(frame.height().saturating_sub(source_y)),
-        )
-        .to_image();
+        let piece = if source_x == 0
+            && source_y == 0
+            && (source_width, source_height) == frame.dimensions()
+        {
+            frame
+        } else {
+            // Crop the packed RGBA rows without a pixel-by-pixel copy.
+            use image::GenericImageView;
+
+            let width = source_width.min(frame.width().saturating_sub(source_x));
+            let height = source_height.min(frame.height().saturating_sub(source_y));
+            let mut crop = frame.buffer_with_dimensions(width, height);
+            if width > 0 && height > 0 {
+                let stride = frame.width() as usize * 4;
+                let start = source_y as usize * stride + source_x as usize * 4;
+                for (i, row) in crop.as_mut().chunks_exact_mut(width as usize * 4).enumerate() {
+                    let offset = start + i * stride;
+                    row.copy_from_slice(&frame.as_raw()[offset..offset + row.len()]);
+                }
+            }
+            crop
+        };
         let destination_width = ((x1 - x0) as f64 * target_scale_x).round() as u32;
         let destination_height = ((y1 - y0) as f64 * target_scale_y).round() as u32;
         let piece = if piece.width() == destination_width && piece.height() == destination_height {
@@ -146,10 +162,55 @@ pub(crate) fn compose_region(
         };
         let destination_x = ((x0 - region.x) as f64 * target_scale_x).round() as i64;
         let destination_y = ((y0 - region.y) as f64 * target_scale_y).round() as i64;
-        image::imageops::overlay(&mut captured, &piece, destination_x, destination_y);
+        // A single piece can own the result only when it exactly covers
+        // the canvas after rounding. Don't keep excess backing storage.
+        if single
+            && destination_x == 0
+            && destination_y == 0
+            && piece.dimensions() == (target_width, target_height)
+            && piece.as_raw().capacity() == target_width as usize * target_height as usize * 4
+        {
+            return over_empty_canvas(piece);
+        }
+        image::imageops::overlay(
+            captured.get_or_insert_with(canvas),
+            &piece,
+            destination_x,
+            destination_y,
+        );
     }
-    Ok(captured)
+    Ok(captured.unwrap_or_else(canvas))
 }
+
+// Match overlay onto a fresh transparent canvas, including transparent
+// black for zero alpha and image's rounding for partial alpha. Rewrap
+// the bytes to retain the canvas's default color metadata.
+#[cfg(target_os = "linux")]
+fn over_empty_canvas(mut piece: RgbaImage) -> Result<RgbaImage> {
+    use image::Pixel;
+
+    // Check fixed-size groups of alpha bytes. Opaque desktop pixels
+    // are already equal to their composite.
+    let blend = |pixels: &mut [[u8; 4]]| {
+        for pixel in pixels {
+            if pixel[3] != 255 {
+                let mut background = image::Rgba([0; 4]);
+                background.blend(&image::Rgba(*pixel));
+                *pixel = background.0;
+            }
+        }
+    };
+    let (blocks, tail) = piece.as_mut().as_chunks_mut::<4>().0.as_chunks_mut::<16>();
+    for block in blocks {
+        if block.iter().fold(255, |a, p| a & p[3]) != 255 {
+            blend(block);
+        }
+    }
+    blend(tail);
+    RgbaImage::from_raw(piece.width(), piece.height(), piece.into_raw())
+        .ok_or_else(|| anyhow::anyhow!("composed frame size mismatch"))
+}
+
 #[cfg(target_os = "linux")]
 pub use kwin::list_windows as list_wayland_windows;
 
@@ -1061,6 +1122,22 @@ pub fn capture_one_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn single_piece_matches_overlay_including_hidden_colors_and_rounding() {
+        let mut frame = RgbaImage::from_fn(256, 256, |x, y| {
+            image::Rgba([x as u8, (x ^ y) as u8, 201, y as u8])
+        });
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        let storage = frame.as_raw().as_ptr();
+        let mut expected = RgbaImage::new(256, 256);
+        image::imageops::overlay(&mut expected, &frame, 0, 0);
+        let actual = over_empty_canvas(frame).unwrap();
+        assert_eq!(actual.as_raw().as_ptr(), storage);
+        assert_eq!(actual.color_space(), expected.color_space());
+        assert_eq!(actual, expected);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
