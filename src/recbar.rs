@@ -254,7 +254,7 @@ mod bar {
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     };
 
-    // logical size; keep in sync with .recbar-wide in styles.css
+    // logical size; keep in sync with .recbar-wide in shared.css
     const BAR_W: u32 = 300;
     const BAR_H: u32 = 36;
 

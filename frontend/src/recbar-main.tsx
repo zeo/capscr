@@ -1,6 +1,6 @@
 import { render } from "solid-js/web";
 import { RecBar } from "./views/RecBar";
-import "./styles.css";
+import "./shared.css";
 
 document.addEventListener("contextmenu", (e) => e.preventDefault());
 

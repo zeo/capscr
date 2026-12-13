@@ -831,7 +831,7 @@ pub mod linux_impl {
     use std::time::Duration;
 
     const LABEL: &str = "recbar";
-    // keep in sync with .recbar in styles.css
+    // keep in sync with .recbar in shared.css
     const BAR_W: u32 = 184;
     const BAR_H: u32 = 36;
     // matches the windows overlay: a 4px ring just outside the region,
