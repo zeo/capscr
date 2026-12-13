@@ -895,9 +895,7 @@ function Hub() {
             type="button"
             class="seg seg-btn"
             onClick={() =>
-              void api
-                .openInExplorer(history.latest()!.path)
-                .catch((e) => pushToast("err", String(e)))
+              void history.revealLatest().catch((e) => pushToast("err", String(e)))
             }
             title="reveal the last capture in the file manager"
           >

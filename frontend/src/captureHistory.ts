@@ -23,18 +23,26 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
     const id = ++revision;
     setLoading(true);
     let rows: HistoryEntry[] | undefined;
+    let newest: Pick<HistoryEntry, "path" | "filename"> | undefined;
+    let error = false;
     try {
-      rows = await api.listCaptures();
-    } catch (error) {
+      if (open()) {
+        rows = await api.listCaptures();
+        const first = rows[0];
+        newest = first && { path: first.path, filename: first.filename };
+      } else {
+        newest = (await api.latestCapture()) ?? undefined;
+      }
+    } catch (reason) {
       if (id !== revision) return;
-      report("could not load captures: " + error);
+      error = true;
+      report("could not load captures: " + reason);
     }
     // A newer refresh (including a delete) takes precedence over late replies.
     if (id !== revision) return;
     batch(() => {
-      const first = rows?.[0];
-      setLatest(first && { path: first.path, filename: first.filename });
-      setFailed(!rows);
+      setLatest(newest);
+      setFailed(error);
       setEntries(open() ? rows : undefined);
       setLoading(false);
     });
@@ -67,5 +75,9 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
     clearTimeout(timer);
     void unlisten.then((stop) => stop?.());
   });
-  return { entries, latest, loading, failed, refetch };
+  const revealLatest = async () => {
+    const current = latest();
+    if (!disposed && current) await api.openInExplorer(current.path);
+  };
+  return { entries, latest, loading, failed, refetch, revealLatest };
 }

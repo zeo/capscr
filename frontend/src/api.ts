@@ -295,6 +295,7 @@ export const api = {
   takeScreenshot: (mode: CaptureMode, post: PostAction) =>
     invoke<void>("take_screenshot", { mode, post }),
   listCaptures: () => invoke<HistoryEntry[]>("list_captures"),
+  latestCapture: () => invoke<Pick<HistoryEntry, "path" | "filename"> | null>("latest_capture"),
   historyThumbnail: (path: string) => invoke<string>("history_thumbnail", { path }),
   deleteCapture: (path: string) => invoke<void>("delete_capture", { path }),
   copyCaptureToClipboard: (path: string) =>

@@ -100,6 +100,31 @@ fn scan_captures(
         .collect()
 }
 
+// Off the History tab the hub footer needs only the latest filename and
+// path. Keep the same scan order and shadowing, without looking up uploads.
+#[derive(Serialize)]
+pub struct LatestCapture {
+    path: String,
+    filename: String,
+}
+
+fn latest_capture_in(
+    output: &std::path::Path,
+    cache: Option<&std::path::Path>,
+) -> Option<LatestCapture> {
+    scan_captures(output, cache, 1)
+        .pop()
+        .map(|row| LatestCapture {
+            path: row.path,
+            filename: row.filename,
+        })
+}
+
+pub fn latest_capture(state: &AppState) -> Option<LatestCapture> {
+    let dir = state.config.lock().unwrap().output.directory.clone();
+    latest_capture_in(&dir, history_dir().as_deref())
+}
+
 pub fn list_captures(state: &AppState) -> Result<Vec<HistoryEntry>, String> {
     let dir = state.config.lock().unwrap().output.directory.clone();
     let mut entries = scan_captures(&dir, history_dir().as_deref(), 1000);
@@ -310,7 +335,7 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
 
 #[cfg(test)]
 mod history_scan_tests {
-    use super::scan_captures;
+    use super::{latest_capture_in, scan_captures};
     use std::fs;
 
     #[test]
@@ -340,6 +365,37 @@ mod history_scan_tests {
         assert!(rows.iter().all(|r| r.has_hdr));
         fs::remove_file(sidecar).unwrap();
         assert_eq!(scan().iter().filter(|r| r.has_hdr).count(), 1);
+    }
+
+    #[test]
+    fn footer_matches_the_grid_even_with_shadowed_files_and_ties() {
+        let out = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let latest = || latest_capture_in(out.path(), Some(cache.path()));
+        fs::create_dir(out.path().join("shadow.png")).unwrap();
+        fs::write(cache.path().join("shadow.png"), b"cache").unwrap();
+        fs::write(out.path().join("ignore.hdr.png"), b"sidecar").unwrap();
+        fs::write(cache.path().join("notes.txt"), b"notes").unwrap();
+        assert!(latest().is_none());
+
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+        for id in 0..15 {
+            let folder = if id < 3 { out.path() } else { cache.path() };
+            fs::File::create(folder.join(format!("frame-{id}.gif")))
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        }
+        let first = &scan_captures(out.path(), Some(cache.path()), 1000)[0];
+        let footer = latest().unwrap();
+        assert_eq!(footer.path, first.path);
+        assert_eq!(footer.filename, first.filename);
+
+        fs::File::create(cache.path().join("new.MP4"))
+            .unwrap()
+            .set_modified(stamp + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(latest().unwrap().filename, "new.MP4");
     }
 
     #[test]

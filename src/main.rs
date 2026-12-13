@@ -436,6 +436,16 @@ fn register_commands(app: ceri::App) -> ceri::App {
             command!(|| commands::list_captures(app_state())),
         )
         .blocking_json_command(
+            "latest_capture",
+            command!(|call| {
+                if call.window == commands::HUB_LABEL {
+                    commands::latest_capture(app_state())
+                } else {
+                    None
+                }
+            }),
+        )
+        .blocking_json_command(
             "history_thumbnail",
             command!(|path: String| block(commands::history_thumbnail(path, app_state()))),
         )

@@ -3,8 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HistoryEntry } from "./api";
 import { createCaptureHistory } from "./captureHistory";
 
-const { list, listen } = vi.hoisted(() => ({ list: vi.fn(), listen: vi.fn() }));
-vi.mock("./api", () => ({ api: { listCaptures: list } }));
+const { list, latestOnly, reveal, listen } = vi.hoisted(() => ({
+  list: vi.fn(), latestOnly: vi.fn(), reveal: vi.fn(), listen: vi.fn(),
+}));
+vi.mock("./api", () => ({
+  api: { listCaptures: list, latestCapture: latestOnly, openInExplorer: reveal },
+}));
 vi.mock("./host", () => ({ listen }));
 
 const files = (...names: string[]) => names.map((filename) => ({ filename, path: "/fixture/" + filename }) as HistoryEntry);
@@ -48,6 +52,7 @@ describe("hub capture history", () => {
     expect(entries()).toBeUndefined();
     expect(latest()).toEqual(files("a")[0]);
     list.mockResolvedValue(files("c", "a", "b"));
+    latestOnly.mockResolvedValue(files("c")[0]);
     saved();
     await settle();
     expect(entries()).toBeUndefined();
@@ -55,12 +60,80 @@ describe("hub capture history", () => {
     setOpen(true);
     await settle();
     expect(entries()).toEqual(files("c", "a", "b"));
-    expect(list).toHaveBeenCalledTimes(3);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(latestOnly).toHaveBeenCalledOnce();
     list.mockResolvedValue([]);
     refetch();
     await settle();
     expect(entries()).toEqual([]);
     expect(latest()).toBeUndefined();
+  });
+
+  it("keeps off-tab bursts compact, and stale footer replies cannot overwrite a reopened grid", async () => {
+    const { entries, latest, setOpen, loading } = mount();
+    await settle();
+    setOpen(false);
+    latestOnly.mockResolvedValueOnce(files("b")[0]);
+    saved();
+    saved();
+    saved();
+    await settle();
+    expect(latest()).toEqual(files("b")[0]);
+    expect(entries()).toBeUndefined();
+    expect(latestOnly).toHaveBeenCalledOnce();
+    let finish!: (row: HistoryEntry) => void;
+    latestOnly.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(latestOnly).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledOnce();
+    expect(loading()).toBe(true);
+    list.mockResolvedValue(files("new", "b", "a"));
+    setOpen(true);
+    await settle();
+    finish(files("stale")[0]);
+    await settle();
+    expect(entries()).toEqual(files("new", "b", "a"));
+    expect(latest()).toEqual(files("new")[0]);
+    expect(loading()).toBe(false);
+  });
+
+  it("reveals the winning path, not a stale same-name result, and ignores a cleared footer", async () => {
+    const { latest, setOpen, refetch, revealLatest } = mount();
+    await settle();
+    setOpen(false);
+    let finish!: (row: HistoryEntry) => void;
+    latestOnly.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const pending = refetch();
+    const current = { filename: "same.jpg", path: "/current/same.jpg" };
+    latestOnly.mockResolvedValueOnce(current);
+    await refetch();
+    finish(files("same.jpg")[0]);
+    await pending;
+    expect(latest()).toEqual(current);
+    await revealLatest();
+    expect(reveal).toHaveBeenCalledWith(current.path);
+    latestOnly.mockResolvedValueOnce(null);
+    await refetch();
+    await revealLatest();
+    expect(reveal).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes an empty folder from failure off-tab, then refreshes on return", async () => {
+    const { latest, setOpen, failed, refetch } = mount();
+    await settle();
+    setOpen(false);
+    latestOnly.mockResolvedValueOnce(null);
+    await refetch();
+    expect(latest()).toBeUndefined();
+    expect(failed()).toBe(false);
+    latestOnly.mockRejectedValueOnce(new Error("offline"));
+    await refetch();
+    expect(failed()).toBe(true);
+    expect(report).toHaveBeenCalledWith(expect.stringContaining("offline"));
+    setOpen(true);
+    await settle();
+    expect(latest()).toEqual(files("a")[0]);
+    expect(failed()).toBe(false);
   });
 
   it("shows a first save immediately, coalesces bursts and cancels pending work on disposal", async () => {
