@@ -16,6 +16,9 @@
 // via the exported `capscr_alloc(size: i32) -> i32` function — plugins that
 // don't export `capscr_alloc` are skipped for hooks that need a payload.
 
+mod epoch;
+
+use self::epoch::EpochClock;
 use super::manifest::{PayloadFormat, PluginManifest, RuntimeSpec};
 use super::MAX_CONFIG_BYTES;
 use anyhow::{anyhow, Result};
@@ -26,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use wasmtime::{AsContextMut, Caller, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
 pub struct WasmPlugin {
+    epochs: EpochClock,
     pub id: String,
     pub name: String,
     store: Mutex<Store<HostState>>,
@@ -168,6 +172,7 @@ const MAX_PLUGIN_TIME_SLICE_MS: u64 = 2000;
 const FETCH_BLOCKED_PORTS: &[u16] = &[0, 22, 23, 25, 110, 143, 445, 3306, 3389, 5432, 6379, 27017];
 
 pub struct WasmHost {
+    epochs: EpochClock,
     engine: Engine,
 }
 
@@ -198,23 +203,13 @@ impl WasmHost {
 
         let engine = Engine::new(&cfg).map_err(|e| anyhow!("wasmtime engine init: {e}"))?;
 
-        // background bumper: increments the engine epoch every 10ms so
-        // plugins that exceed their per-hook deadline trap promptly. one
-        // bumper covers every plugin sharing this engine. it holds a weak
-        // handle so a plugin reload that drops the old engine also ends it
         let engine_weak = engine.weak();
-        std::thread::Builder::new()
-            .name("capscr-wasm-epoch".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                match engine_weak.upgrade() {
-                    Some(engine) => engine.increment_epoch(),
-                    None => break,
-                }
-            })
-            .ok();
-
-        Ok(Self { engine })
+        let epochs = EpochClock::start(move || {
+            if let Some(engine) = engine_weak.upgrade() {
+                engine.increment_epoch();
+            }
+        })?;
+        Ok(Self { engine, epochs })
     }
 
     pub fn load(&self, plugin_dir: &Path, manifest: &PluginManifest) -> Result<WasmPlugin> {
@@ -520,6 +515,7 @@ impl WasmHost {
         // before instantiate rather than only before hook calls
         // the epoch is metered too, and a short deadline set before linking
         // can lapse on a busy machine and trap a perfectly normal module
+        let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(DEFAULT_HOOK_FUEL);
         store.set_epoch_deadline(deadline_ticks);
         let instance = linker
@@ -585,6 +581,7 @@ impl WasmHost {
                 .is_some_and(|grants| grants.iter().any(|granted| granted == grant))
         };
         Ok(WasmPlugin {
+            epochs: self.epochs.clone(),
             id: manifest.plugin.id.clone(),
             name: manifest.plugin.name.clone(),
             store: Mutex::new(store),
@@ -621,6 +618,7 @@ impl WasmPlugin {
 
         // refresh per-hook budgets before each call so a plugin that exhausted
         // fuel or epoch ticks in a previous hook gets a fresh deadline
+        let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(DEFAULT_HOOK_FUEL);
         let deadline = store.data().deadline_ticks;
         store.set_epoch_deadline(deadline);
@@ -674,6 +672,7 @@ impl WasmPlugin {
             .lock()
             .map_err(|_| anyhow!("plugin '{}' store poisoned", self.id))?;
 
+        let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(DEFAULT_HOOK_FUEL);
         let deadline = store.data().deadline_ticks;
         store.set_epoch_deadline(deadline);
@@ -759,6 +758,7 @@ impl WasmPlugin {
             .store
             .lock()
             .map_err(|_| anyhow!("plugin '{}' store poisoned", self.id))?;
+        let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(UPLOAD_HOOK_FUEL);
         let deadline = store.data().deadline_ticks;
         store.set_epoch_deadline(deadline);
@@ -1253,6 +1253,42 @@ mod tests {
                 (br $copy)))
             (call $log (i32.const 2) (i32.const 2048) (local.get $len))))
     "#;
+
+    #[test]
+    fn epoch_budget_survives_idle_and_is_reset_on_next_hook() {
+        let (_dir, plugin) = load_plugin(ECHO_WAT, HashMap::new());
+        // load_plugin has already dropped the host; the plugin must retain
+        // the clock. A short gap also allows its last active tick to settle.
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        {
+            let _running = plugin.epochs.enter().unwrap();
+            let mut store = plugin.store.lock().unwrap();
+            store.set_fuel(DEFAULT_HOOK_FUEL).unwrap();
+            store.set_epoch_deadline(1);
+            // Simulate the wait between an import and guest re-entry.
+            // No busy guest loop or real clipboard / network access.
+            let start = std::time::Instant::now();
+            let alloc = plugin.alloc.as_ref().unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if let Err(err) = alloc.call(&mut *store, 1) {
+                    assert!(
+                        matches!(
+                            err.downcast_ref::<wasmtime::Trap>(),
+                            Some(wasmtime::Trap::Interrupt)
+                        ),
+                        "{err:?}"
+                    );
+                    break;
+                }
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(3),
+                    "clock did not tick"
+                );
+            }
+        }
+        plugin.call_hook("on_capture_saved", "fixture").unwrap();
+    }
 
     #[test]
     fn hook_roundtrip_passes_payload_to_guest() {
