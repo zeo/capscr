@@ -90,7 +90,9 @@ pub async fn reupload_capture(
     upload_path(app, config, canonical).await
 }
 
-fn read_upload_file(path: &std::path::Path) -> Result<(Vec<u8>, &'static str, String), String> {
+fn read_upload_file(
+    path: &std::path::Path,
+) -> Result<(crate::upload::UploadData, &'static str, String), String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -104,7 +106,7 @@ fn read_upload_file(path: &std::path::Path) -> Result<(Vec<u8>, &'static str, St
     if metadata.len() > 100 * 1024 * 1024 {
         return Err("file too large to upload (>100 MB)".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = crate::upload::UploadData::read(path).map_err(|e| e.to_string())?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -425,7 +427,10 @@ mod read_upload_file_tests {
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"bytes").unwrap();
-            let (bytes, got, file_name) = read_upload_file(&path).unwrap();
+            let (data, got, file_name) = read_upload_file(&path).unwrap();
+            let crate::upload::UploadData::Bytes(bytes) = data else {
+                panic!("expected the file to fit");
+            };
             assert_eq!(
                 (bytes.as_slice(), got, file_name.as_str()),
                 (&b"bytes"[..], mime, name)

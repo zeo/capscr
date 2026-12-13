@@ -976,7 +976,7 @@ fn apply_gif_post_action(
             };
             std::thread::spawn(move || {
                 let _pending_mutation = pending_mutation;
-                let bytes = match std::fs::read(&path) {
+                let bytes = match crate::upload::UploadData::read(&path) {
                     Ok(b) => b,
                     Err(e) => {
                         emit_error(&app2, "upload", &e.to_string());

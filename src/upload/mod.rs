@@ -9,6 +9,66 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const MAX_UPLOAD_SIZE: usize = 32 * 1024 * 1024;
+
+// File reads precede client setup. Keep the size rejection at upload_raw so a
+// read error or client setup failure still takes precedence.
+pub(crate) enum UploadData {
+    Bytes(Vec<u8>),
+    TooLarge(u64),
+}
+
+impl UploadData {
+    pub(crate) fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let hint = file.metadata().map_or(0, |m| m.len());
+        Self::read_from(file, hint, MAX_UPLOAD_SIZE)
+    }
+
+    fn read_from(mut reader: impl Read, hint: u64, limit: usize) -> std::io::Result<Self> {
+        // The size hint can be stale. Retain at most the accepted prefix, then
+        // count any overflow through EOF for the same exact error and byte count.
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(hint.min(limit as u64) as usize)?;
+        loop {
+            let room = bytes.capacity().min(limit) - bytes.len();
+            let read = reader.by_ref().take(room as u64).read_to_end(&mut bytes)?;
+            if read < room {
+                return Ok(Self::Bytes(bytes));
+            }
+            if bytes.len() == limit {
+                let extra = std::io::copy(&mut reader, &mut std::io::sink())?;
+                return Ok(if extra == 0 {
+                    Self::Bytes(bytes)
+                } else {
+                    Self::TooLarge(limit as u64 + extra)
+                });
+            }
+
+            // Only grow if there's more data. Letting read_to_end grow the Vec
+            // itself can double a nearly full 32 MiB buffer for one extra byte.
+            let mut probe = [0];
+            match reader.read(&mut probe) {
+                Ok(0) => return Ok(Self::Bytes(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            let growth = bytes.len().max(8192).min(limit - bytes.len());
+            bytes.try_reserve_exact(growth)?;
+            bytes.push(probe[0]);
+        }
+    }
+
+    fn checked(&self) -> Result<&[u8]> {
+        let size = match self {
+            Self::Bytes(data) if data.len() <= MAX_UPLOAD_SIZE => return Ok(data),
+            Self::Bytes(data) => data.len() as u64,
+            Self::TooLarge(size) => *size,
+        };
+        Err(anyhow!("Upload too large ({size} bytes)"))
+    }
+}
+
 const UPLOAD_TIMEOUT_SECS: u64 = 60;
 const MAX_URL_LEN: usize = 2048;
 const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
@@ -383,20 +443,18 @@ impl ImageUploader {
     }
 
     pub fn upload(&self, image: &RgbaImage, service: &UploadService) -> Result<UploadResult> {
-        let png_data = self.encode_png(image)?;
+        let png_data = UploadData::Bytes(self.encode_png(image)?);
         self.upload_raw(&png_data, "image/png", "screenshot.png", service)
     }
 
-    pub fn upload_raw(
+    pub(crate) fn upload_raw(
         &self,
-        data: &[u8],
+        input: &UploadData,
         mime: &str,
         file_name: &str,
         service: &UploadService,
     ) -> Result<UploadResult> {
-        if data.len() > MAX_UPLOAD_SIZE {
-            return Err(anyhow!("Upload too large ({} bytes)", data.len()));
-        }
+        let data = input.checked()?;
         // retry transient network failures up to 3 times with exponential
         // backoff (300ms, 600ms). HTTP-status errors and parser errors are
         // NOT retried — those indicate a real problem at the destination,
@@ -2113,6 +2171,49 @@ mod tests {
         let e = anyhow!("Upload failed with status: 401 Unauthorized")
             .context("uploading 20260504.png");
         assert!(!is_transient_upload_error(&e));
+    }
+
+    #[test]
+    fn upload_data_uses_actual_length_even_if_the_file_changes() {
+        for hint in [0, 3, 4, u64::MAX] {
+            for size in 0..=7 {
+                let input = &b"abcdefg"[..size];
+                let data = UploadData::read_from(input, hint, 4).unwrap();
+                if size <= 4 {
+                    assert_eq!(data.checked().unwrap(), input);
+                } else {
+                    assert_eq!(
+                        data.checked().unwrap_err().to_string(),
+                        format!("Upload too large ({size} bytes)")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upload_data_growth_stops_at_the_limit() {
+        let source = std::io::repeat(0).take(8192);
+        let UploadData::Bytes(bytes) = UploadData::read_from(source, 8191, 8192).unwrap() else {
+            panic!("expected an exact fit");
+        };
+        assert_eq!(bytes.len(), 8192);
+        assert!(bytes.capacity() <= 8192);
+    }
+
+    #[test]
+    fn upload_data_keeps_read_errors_after_the_limit() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("late read error"))
+            }
+        }
+        let source = b"abcde".as_slice().chain(Broken);
+        let Err(error) = UploadData::read_from(source, 5, 4) else {
+            panic!("expected a read error");
+        };
+        assert_eq!(error.to_string(), "late read error");
     }
 
     #[test]
