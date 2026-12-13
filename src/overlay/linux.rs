@@ -247,24 +247,23 @@ fn compose_frozen_region(rect: Rectangle, surfaces: &[SelectorSurface]) -> Optio
 
     let target_scale_x = pieces.iter().map(|piece| piece.2).fold(1.0f64, f64::max);
     let target_scale_y = pieces.iter().map(|piece| piece.3).fold(1.0f64, f64::max);
-    let mut captured = RgbaImage::new(
-        (rect.width as f64 * target_scale_x).round().max(1.0) as u32,
-        (rect.height as f64 * target_scale_y).round().max(1.0) as u32,
-    );
+    let target_width = (rect.width as f64 * target_scale_x).round().max(1.0) as u32;
+    let target_height = (rect.height as f64 * target_scale_y).round().max(1.0) as u32;
+    let single = pieces.len() == 1;
+    let mut captured = None;
 
     for (surface, (x0, y0, x1, y1), scale_x, scale_y) in pieces {
         let source_x = ((x0 - surface.rect.0) as f64 * scale_x).round() as u32;
         let source_y = ((y0 - surface.rect.1) as f64 * scale_y).round() as u32;
         let source_right = ((x1 - surface.rect.0) as f64 * scale_x).round() as u32;
         let source_bottom = ((y1 - surface.rect.1) as f64 * scale_y).round() as u32;
-        let piece = image::imageops::crop_imm(
-            &*surface.frame,
+        let piece = crate::capture::crop_rgba(
+            &surface.frame,
             source_x,
             source_y,
             source_right.saturating_sub(source_x),
             source_bottom.saturating_sub(source_y),
-        )
-        .to_image();
+        );
         let destination_width = ((x1 - x0) as f64 * target_scale_x).round().max(1.0) as u32;
         let destination_height = ((y1 - y0) as f64 * target_scale_y).round().max(1.0) as u32;
         let piece = if piece.width() == destination_width && piece.height() == destination_height {
@@ -277,14 +276,26 @@ fn compose_frozen_region(rect: Rectangle, surfaces: &[SelectorSurface]) -> Optio
                 image::imageops::FilterType::CatmullRom,
             )
         };
+        let destination_x = ((x0 - rect.x) as f64 * target_scale_x).round() as i64;
+        let destination_y = ((y0 - rect.y) as f64 * target_scale_y).round() as i64;
+        // Only the fresh crop or resize can become the result. The selector
+        // still owns its frozen surface, even for a whole-output selection.
+        if single
+            && destination_x == 0
+            && destination_y == 0
+            && piece.dimensions() == (target_width, target_height)
+            && piece.as_raw().capacity() == target_width as usize * target_height as usize * 4
+        {
+            return crate::capture::over_empty_canvas(piece).ok();
+        }
         image::imageops::overlay(
-            &mut captured,
+            captured.get_or_insert_with(|| RgbaImage::new(target_width, target_height)),
             &piece,
-            ((x0 - rect.x) as f64 * target_scale_x).round() as i64,
-            ((y0 - rect.y) as f64 * target_scale_y).round() as i64,
+            destination_x,
+            destination_y,
         );
     }
-    Some(captured)
+    captured
 }
 
 pub fn select(frozen_frame: Option<Arc<RgbaImage>>) -> SelectionResult {
@@ -827,6 +838,30 @@ mod tests {
             image::imageops::crop_imm(&*surfaces[0].frame, 3, 2, image.width(), image.height())
                 .to_image();
         assert_eq!(image.as_raw(), expected.as_raw());
+    }
+
+    #[test]
+    fn frozen_crop_matches_overlay_for_all_alpha_values_and_keeps_the_surface() {
+        let mut frame = RgbaImage::from_fn(36, 10, |x, y| {
+            Rgba([119, x as u8, 217, (y * 32 + x) as u8])
+        });
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        let frame = Arc::new(frame);
+        let surfaces = [SelectorSurface {
+            label: "left".into(),
+            output_name: None,
+            frame: Arc::clone(&frame),
+            origin: (-36, 0),
+            windows: Vec::new(),
+            rect: (-36, 0, 36, 10),
+        }];
+        let mut expected = RgbaImage::new(32, 8);
+        image::imageops::overlay(&mut expected, &*frame, -2, -1);
+
+        let crop = compose_frozen_region(Rectangle::new(-34, 1, 32, 8), &surfaces).unwrap();
+        assert_eq!(crop.color_space(), expected.color_space());
+        assert_eq!(crop, expected);
+        assert!(Arc::ptr_eq(&frame, &surfaces[0].frame));
     }
 
     // this machine's topology in miniature: a portrait scale-1 output beside

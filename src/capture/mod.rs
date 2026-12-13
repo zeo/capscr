@@ -172,7 +172,7 @@ pub(crate) fn compose_region(
 // black for zero alpha and image's rounding for partial alpha. Rewrap
 // the bytes to retain the canvas's default color metadata.
 #[cfg(target_os = "linux")]
-fn over_empty_canvas(mut piece: RgbaImage) -> Result<RgbaImage> {
+pub(crate) fn over_empty_canvas(mut piece: RgbaImage) -> Result<RgbaImage> {
     use image::Pixel;
 
     // Check fixed-size groups of alpha bytes. Opaque desktop pixels
