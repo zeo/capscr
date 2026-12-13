@@ -306,15 +306,18 @@ async fn await_thumbnail(
     }
 }
 
-// Match image::imageops::thumbnail's rounded box averages on packed RGB8.
+// Match image::imageops::thumbnail's rounded RGB averages on RGB8 and RGBA8.
 // Keep both f32 endpoints per block: the right edge need not be exactly
 // the next left edge. Defer empty (interpolated) or huge boxes to image.
-fn thumbnail_rgb8(
-    frame: &image::RgbImage,
+fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel<Subpixel = u8> + 'static>(
+    frame: &image::ImageBuffer<P, Vec<u8>>,
     width: u32,
     height: u32,
 ) -> Option<image::RgbImage> {
     let (w, h) = frame.dimensions();
+    if CHANNELS < 3 || CHANNELS != usize::from(P::CHANNEL_COUNT) {
+        return None;
+    }
     if width == 0 || height == 0 || width > w || height > h {
         return None;
     }
@@ -330,7 +333,7 @@ fn thumbnail_rgb8(
     for x in 0..width {
         columns.push(span(x, x_scale, w)?);
     }
-    let pixels = frame.as_raw().as_chunks::<3>().0;
+    let pixels = frame.as_raw().as_chunks::<CHANNELS>().0;
     let mut small = image::RgbImage::new(width, height);
     small.set_color_space(frame.color_space()).ok()?;
     for (y, row) in small.rows_mut().enumerate() {
@@ -344,13 +347,19 @@ fn thumbnail_rgb8(
             let mut sum = [count / 2; 3];
             for src_y in rows.clone() {
                 let base = src_y * w as usize;
-                for &[r, g, b] in &pixels[base + col.start..base + col.end] {
-                    sum[0] += u32::from(r);
-                    sum[1] += u32::from(g);
-                    sum[2] += u32::from(b);
+                for pixel in &pixels[base + col.start..base + col.end] {
+                    sum[0] += u32::from(pixel[0]);
+                    sum[1] += u32::from(pixel[1]);
+                    sum[2] += u32::from(pixel[2]);
                 }
             }
-            out.0 = sum.map(|v| (v / count) as u8);
+            // 1080p and 4K give 4x4 and 8x8 boxes respectively.
+            out.0 = if CHANNELS == 4 && count.is_power_of_two() {
+                let shift = count.trailing_zeros();
+                sum.map(|v| (v >> shift) as u8)
+            } else {
+                sum.map(|v| (v / count) as u8)
+            };
         }
     }
     Some(small)
@@ -365,12 +374,22 @@ fn thumbnail_pixels(frame: image::DynamicImage) -> image::RgbImage {
     // extreme heights where adjacent row indices are no longer exact in f32.
     let same = (frame.width(), frame.height()) == (width, height)
         && height <= 1 << f32::MANTISSA_DIGITS;
-    if let Some(rgb) = frame.as_rgb8() {
-        // JPEG discards alpha; don't expand the whole image just to add it.
-        if same {
-            return frame.into_rgb8();
-        }
-        if let Some(small) = thumbnail_rgb8(rgb, width, height) {
+    if same && frame.as_rgb8().is_some() {
+        return frame.into_rgb8();
+    }
+    if !same {
+        // The sampler averages channels independently. JPEG drops alpha,
+        // so include even fully transparent pixels' RGB without weighting.
+        let small = match &frame {
+            image::DynamicImage::ImageRgb8(rgb) => thumbnail_packed::<3, _>(rgb, width, height),
+            // For a tiny strip, keep the old sampler if its RGBA result
+            // would take less space than the column ranges.
+            image::DynamicImage::ImageRgba8(rgba) if height >= 4 => {
+                thumbnail_packed::<4, _>(rgba, width, height)
+            }
+            _ => None,
+        };
+        if let Some(small) = small {
             return small;
         }
     }
@@ -586,12 +605,26 @@ mod thumbnail_request_tests {
     }
 
     #[test]
+    fn packed_rgba_matches_image_even_for_fully_transparent_colors() {
+        for (width, height) in [(481, 37), (483, 37), (1365, 767), (1929, 41)] {
+            let frame = RgbaImage::from_fn(width, height, |x, y| {
+                let alpha = [0, 1, 38, 127, 254, 255][(x % 6) as usize];
+                image::Rgba([x as u8, (y * 7) as u8, (x ^ y) as u8, alpha])
+            });
+            let expected = image::imageops::thumbnail(&frame, 480, 36);
+            let expected = image::DynamicImage::ImageRgba8(expected).to_rgb8();
+            assert_eq!(thumbnail_packed::<4, _>(&frame, 480, 36).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn packed_sampler_defers_interpolation_and_empty_images() {
         let small = image::RgbImage::new(1, 1);
-        assert!(thumbnail_rgb8(&small, 0, 1).is_none());
-        assert!(thumbnail_rgb8(&small, 2, 1).is_none());
-        assert!(thumbnail_rgb8(&small, 1, 2).is_none());
-        assert!(thumbnail_rgb8(&image::RgbImage::new(0, 0), 1, 1).is_none());
+        assert!(thumbnail_packed::<4, _>(&small, 1, 1).is_none());
+        assert!(thumbnail_packed::<3, _>(&small, 0, 1).is_none());
+        assert!(thumbnail_packed::<3, _>(&small, 2, 1).is_none());
+        assert!(thumbnail_packed::<3, _>(&small, 1, 2).is_none());
+        assert!(thumbnail_packed::<3, _>(&image::RgbImage::new(0, 0), 1, 1).is_none());
     }
 
     #[test]
