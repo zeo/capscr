@@ -103,10 +103,10 @@ fn srgb_lut() -> &'static [u8; SRGB_LUT_SIZE] {
 }
 
 #[inline]
-fn linear_to_srgb_u8(linear: f32) -> u8 {
+fn linear_to_srgb_u8(linear: f32, lut: &[u8; SRGB_LUT_SIZE]) -> u8 {
     let clamped = linear.clamp(0.0, 1.0);
     let idx = (clamped * ((SRGB_LUT_SIZE - 1) as f32)) as usize;
-    srgb_lut()[idx.min(SRGB_LUT_SIZE - 1)]
+    lut[idx.min(SRGB_LUT_SIZE - 1)]
 }
 
 // normalized PQ encode: v in [0, 1] where 1.0 = 10000 nits absolute, output
@@ -197,13 +197,32 @@ fn tonemap_pixel(r: f32, g: f32, b: f32, b_param: f32) -> (f32, f32, f32) {
     (r_desat * scale, g_desat * scale, b_desat * scale)
 }
 
-#[allow(clippy::uninit_vec)]
 pub fn scrgb_to_sdr_bt2390(
     scrgb_rgba: &[f32],
     width: u32,
     height: u32,
     sdr_white_nits: f32,
     params: TonemapParams,
+) -> RgbaImage {
+    tonemap_pixels(
+        scrgb_rgba.as_chunks::<4>().0,
+        width,
+        height,
+        sdr_white_nits,
+        params,
+        |pixel| *pixel,
+    )
+}
+
+// Sample the peak and render from the same source. Only the sampled pixels
+// are decoded twice; a packed capture needs no expanded full-frame buffers.
+pub(super) fn tonemap_pixels<P: Sync + PartialEq>(
+    pixels: &[P],
+    width: u32,
+    height: u32,
+    sdr_white_nits: f32,
+    params: TonemapParams,
+    decode: impl Fn(&P) -> [f32; 4] + Sync,
 ) -> RgbaImage {
     if width == 0 || height == 0 || width > MAX_TONEMAP_DIMENSION || height > MAX_TONEMAP_DIMENSION
     {
@@ -213,10 +232,10 @@ pub fn scrgb_to_sdr_bt2390(
         Some(c) if c <= MAX_TONEMAP_PIXELS => c,
         _ => return RgbaImage::new(1, 1),
     };
-    if scrgb_rgba.len() < pixel_count * 4 {
+    if pixels.len() < pixel_count {
         return RgbaImage::new(width, height);
     }
-    let scrgb = &scrgb_rgba[..pixel_count * 4];
+    let pixels = &pixels[..pixel_count];
 
     // working space: scRGB units (1.0 = 80 nits) rescaled so the OS-reported
     // SDR-white pixel sits exactly at 1.0. SDR pixels on an HDR display land
@@ -234,10 +253,8 @@ pub fn scrgb_to_sdr_bt2390(
     // estimate working-space peak of the frame by sampling
     let mut raw_peak = 1.0f32;
     let stride = (pixel_count / 100_000).max(1);
-    for i in (0..pixel_count).step_by(stride) {
-        let r = scrgb[i * 4];
-        let g = scrgb[i * 4 + 1];
-        let b = scrgb[i * 4 + 2];
+    for pixel in pixels.iter().step_by(stride) {
+        let [r, g, b, _] = decode(pixel);
         if r.is_finite() && g.is_finite() && b.is_finite() {
             let m = r.max(g).max(b);
             if m > raw_peak {
@@ -270,23 +287,28 @@ pub fn scrgb_to_sdr_bt2390(
         .unwrap_or(4)
         .max(1);
     let chunk_pixels = pixel_count.div_ceil(thread_count);
-    let mut out_bytes = Vec::with_capacity(pixel_count * 4);
-    unsafe {
-        out_bytes.set_len(pixel_count * 4);
-    }
+    let mut out_bytes = vec![0; pixel_count * 4];
 
     std::thread::scope(|s| {
-        for (chunk_idx, out_chunk) in out_bytes.chunks_mut(chunk_pixels * 4).enumerate() {
-            let src_start = chunk_idx * chunk_pixels * 4;
-            let src_end = (src_start + out_chunk.len()).min(scrgb.len());
-            let src_chunk = &scrgb[src_start..src_end];
-            s.spawn(move || {
-                let pixels = out_chunk.len() / 4;
-                for i in 0..pixels {
-                    let r_raw = src_chunk[i * 4];
-                    let g_raw = src_chunk[i * 4 + 1];
-                    let b_raw = src_chunk[i * 4 + 2];
-                    let a_raw = src_chunk[i * 4 + 3];
+        let decode = &decode;
+        let chunks = pixels
+            .chunks(chunk_pixels)
+            .zip(out_bytes.chunks_mut(chunk_pixels * 4));
+        let count = chunks.len();
+        for (index, (src_chunk, out_chunk)) in chunks.enumerate() {
+            let mut render = move || {
+                let output = out_chunk.as_chunks_mut::<4>().0;
+                let lut = srgb_lut();
+                let mut previous = None;
+                let mut color = [0; 4];
+                for (src, dst) in src_chunk.iter().zip(output) {
+                    // Large areas of desktop UI are flat. Reuse an identical
+                    // pixel only within this chunk, including its alpha.
+                    if previous == Some(src) {
+                        *dst = color;
+                        continue;
+                    }
+                    let [r_raw, g_raw, b_raw, a_raw] = decode(src);
 
                     let r = if r_raw.is_finite() {
                         (r_raw * coeff).max(0.0)
@@ -311,53 +333,54 @@ pub fn scrgb_to_sdr_bt2390(
 
                     let (r_tm, g_tm, b_tm) = tonemap_pixel(r, g, b, b_param);
 
-                    out_chunk[i * 4] = linear_to_srgb_u8(r_tm);
-                    out_chunk[i * 4 + 1] = linear_to_srgb_u8(g_tm);
-                    out_chunk[i * 4 + 2] = linear_to_srgb_u8(b_tm);
-                    out_chunk[i * 4 + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+                    dst[0] = linear_to_srgb_u8(r_tm, lut);
+                    dst[1] = linear_to_srgb_u8(g_tm, lut);
+                    dst[2] = linear_to_srgb_u8(b_tm, lut);
+                    dst[3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+                    previous = Some(src);
+                    color = *dst;
                 }
-            });
+            };
+            // Render the last chunk on the calling thread instead of
+            // blocking it while an extra worker does the same job.
+            if index + 1 == count {
+                render();
+            } else {
+                s.spawn(render);
+            }
         }
     });
 
     RgbaImage::from_raw(width, height, out_bytes).unwrap_or_else(|| RgbaImage::new(width, height))
 }
 
-#[allow(clippy::uninit_vec)]
 pub fn hdr10_to_sdr_bt2390(
-    pq_data: &[u16],
+    packed: &[u8],
     width: u32,
     height: u32,
     sdr_white_nits: f32,
     params: TonemapParams,
 ) -> RgbaImage {
-    if width == 0 || height == 0 || width > MAX_TONEMAP_DIMENSION || height > MAX_TONEMAP_DIMENSION
-    {
-        return RgbaImage::new(1, 1);
-    }
-    let pixel_count = match (width as usize).checked_mul(height as usize) {
-        Some(c) if c <= MAX_TONEMAP_PIXELS => c,
-        _ => return RgbaImage::new(1, 1),
-    };
-    if pq_data.len() < pixel_count * 4 {
-        return RgbaImage::new(width, height);
-    }
-
-    // decode PQ -> linear nits, convert to bt.709 primaries, then rescale into
-    // scRGB (1.0 = 80 nits) so we can hand off to the scRGB path, which clamps
-    // the out-of-gamut negatives
-    let mut scrgb = Vec::with_capacity(pixel_count * 4);
-    unsafe {
-        scrgb.set_len(pixel_count * 4);
-    }
-    for (src, dest) in pq_data.as_chunks::<4>().0.iter().zip(scrgb.as_chunks_mut::<4>().0) {
-        let [r, g, b] = bt2020_to_bt709([0, 1, 2].map(|i| pq_to_linear(src[i] as f32 / 65535.0)));
-        dest[0] = r / 80.0;
-        dest[1] = g / 80.0;
-        dest[2] = b / 80.0;
-        dest[3] = src[3] as f32 / 65535.0;
-    }
-    scrgb_to_sdr_bt2390(&scrgb, width, height, sdr_white_nits, params)
+    // All 1024 possible PQ levels, not an approximation. Use the same
+    // 10-to-16-bit replication as the HDR PNG writer before normalizing.
+    let pq_nits: [f32; 1024] = std::array::from_fn(|level| {
+        let expanded = super::hdr_png::unpack_rgb10a2(level as u32)[0];
+        pq_to_linear(f32::from(expanded) / 65535.0)
+    });
+    tonemap_pixels(
+        packed.as_chunks::<4>().0,
+        width,
+        height,
+        sdr_white_nits,
+        params,
+        |pixel| {
+            let word = u32::from_le_bytes(*pixel);
+            let rgb = [0, 10, 20].map(|shift| pq_nits[((word >> shift) & 0x3ff) as usize]);
+            let [r, g, b] = bt2020_to_bt709(rgb);
+            let alpha = ((word >> 30) * 0x5555) as f32 / 65535.0;
+            [r / 80.0, g / 80.0, b / 80.0, alpha]
+        },
+    )
 }
 
 fn effective_sdr_white(detected_nits: f32, override_nits: f32) -> f32 {
@@ -440,7 +463,8 @@ mod tests {
             let scale = compressed / max_val;
             (r_desat * scale, g_desat * scale, b_desat * scale)
         };
-        let encode = |(r, g, b): (f32, f32, f32)| [r, g, b].map(linear_to_srgb_u8);
+        let lut = srgb_lut();
+        let encode = |(r, g, b): (f32, f32, f32)| [r, g, b].map(|v| linear_to_srgb_u8(v, lut));
         let steps: Vec<f32> = (0..=80).map(|i| i as f32 * 0.05).collect();
         for l_src in [1.05f32, 2.0, 6.0, 12.0, 40.0] {
             let b_param = solve_b_param(l_src);
@@ -627,8 +651,10 @@ mod tests {
 
     #[test]
     fn hdr10_tonemap_applies_the_gamut_matrix_once() {
-        let g = (linear_to_pq_norm(100.0 / 10000.0) * 65535.0).round() as u16;
-        let img = hdr10_to_sdr_bt2390(&[0, g, 0, 65535], 1, 1, 250.0, TonemapParams::default());
+        let level = (linear_to_pq_norm(100.0 / 10000.0) * 1023.0).round() as u32;
+        let packed = ((level << 10) | (3 << 30)).to_le_bytes();
+        let img = hdr10_to_sdr_bt2390(&packed, 1, 1, 250.0, TonemapParams::default());
+        let g = (level << 6) | (level >> 4);
         let [r709, g709, b709] = bt2020_to_bt709([0.0, pq_to_linear(g as f32 / 65535.0), 0.0]);
         let expected = scrgb_to_sdr_bt2390(
             &[r709 / 80.0, g709 / 80.0, b709 / 80.0, 1.0],
@@ -644,8 +670,43 @@ mod tests {
     }
 
     #[test]
+    fn packed_hdr10_matches_expanded_levels_and_alpha() {
+        let mut packed = Vec::new();
+        let mut expanded = Vec::new();
+        for r in 0..1024u32 {
+            let g = 1023 - r;
+            let b = (r * 7) & 1023;
+            let a = r & 3;
+            let word = r | (g << 10) | (b << 20) | (a << 30);
+            packed.extend_from_slice(&word.to_le_bytes());
+            let nits = [r, g, b].map(|c| pq_to_linear(((c << 6) | (c >> 4)) as f32 / 65535.0));
+            expanded.extend(bt2020_to_bt709(nits).map(|c| c / 80.0));
+            expanded.push((a * 0x5555) as f32 / 65535.0);
+        }
+        let params = TonemapParams::default();
+        assert_eq!(
+            hdr10_to_sdr_bt2390(&packed, 32, 32, 250.0, params),
+            scrgb_to_sdr_bt2390(&expanded, 32, 32, 250.0, params)
+        );
+    }
+
+    #[test]
+    fn packed_hdr10_repeats_keep_alpha_transitions() {
+        let mut packed = Vec::new();
+        for a in 0..4u32 {
+            let pixel = ((a << 30) | 0x1234_5678).to_le_bytes();
+            packed.extend_from_slice(&pixel.repeat(19));
+        }
+        let img = hdr10_to_sdr_bt2390(&packed, 76, 1, 200.0, TonemapParams::default());
+        for (i, pixel) in img.pixels().enumerate() {
+            assert_eq!(pixel[3], (i / 19) as u8 * 85);
+            assert_eq!(&pixel.0[..3], &img.get_pixel(0, 0).0[..3]);
+        }
+    }
+
+    #[test]
     fn hdr10_roundtrip_does_not_panic() {
-        let pq: Vec<u16> = vec![32768, 32768, 32768, 65535];
+        let pq = (512u32 | (512 << 10) | (512 << 20) | (3 << 30)).to_le_bytes();
         let img = hdr10_to_sdr_bt2390(&pq, 1, 1, 250.0, TonemapParams::default());
         assert_eq!(img.width(), 1);
     }

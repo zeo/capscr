@@ -2,7 +2,9 @@ use anyhow::{anyhow, Result};
 use image::RgbaImage;
 
 use super::current_tonemap_params;
-use super::tonemapping::{hdr10_to_sdr_bt2390, scrgb_to_sdr_bt2390, TonemapParams};
+use super::tonemapping::{
+    hdr10_to_sdr_bt2390, scrgb_to_sdr_bt2390, tonemap_pixels, TonemapParams,
+};
 
 const MAX_HDR_DIMENSION: u32 = 16384;
 const MAX_HDR_PIXELS: usize = 256 * 1024 * 1024;
@@ -328,26 +330,50 @@ impl HdrCapture {
                     );
                     return RgbaImage::new(width, height);
                 }
-                let float_data: Vec<f32> = raw_data[..expected_bytes]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|chunk| {
-                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        let v = f16_to_f32(bits);
-                        if v.is_finite() {
-                            v
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect();
-                scrgb_to_sdr_bt2390(&float_data, width, height, sdr_white, params)
+                let decode = |bits| {
+                    let value = f16_to_f32(bits);
+                    if value.is_finite() {
+                        value
+                    } else {
+                        0.0
+                    }
+                };
+
+                // A frame-local table covers every half-float bit pattern
+                // in 256 KiB. For small inputs, converting the channels once
+                // is cheaper and uses at most the same amount of memory.
+                const HALF_LEVELS: usize = u16::MAX as usize + 1;
+                if pixel_count * 4 <= HALF_LEVELS {
+                    let floats: Vec<_> = raw_data[..expected_bytes]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| decode(u16::from_le_bytes(*pair)))
+                        .collect();
+                    return scrgb_to_sdr_bt2390(&floats, width, height, sdr_white, params);
+                }
+                let values: Vec<_> = (0..=u16::MAX).map(decode).collect();
+                let table: &[f32; HALF_LEVELS] = values
+                    .as_slice()
+                    .try_into()
+                    .expect("one entry per half-float bit pattern");
+                tonemap_pixels(
+                    raw_data.as_chunks::<8>().0,
+                    width,
+                    height,
+                    sdr_white,
+                    params,
+                    |pixel| {
+                        [0, 2, 4, 6].map(|i| {
+                            let bits = u16::from_le_bytes([pixel[i], pixel[i + 1]]);
+                            table[usize::from(bits)]
+                        })
+                    },
+                )
             }
             HdrFormat::Hdr10 => {
                 // DXGI desktop duplication delivers HDR10 as R10G10B10A2_UNORM,
                 // 4 bytes per pixel, packed: r=bits 0-9, g=10-19, b=20-29, a=30-31.
-                // unpack into PQ-normalized u16 quads for hdr10_to_sdr_bt2390.
                 let expected_bytes = pixel_count.saturating_mul(4);
                 if raw_data.len() < expected_bytes {
                     tracing::warn!(
@@ -357,21 +383,7 @@ impl HdrCapture {
                     );
                     return RgbaImage::new(width, height);
                 }
-                let mut u16_data: Vec<u16> = Vec::with_capacity(pixel_count * 4);
-                for chunk in raw_data[..expected_bytes].as_chunks::<4>().0 {
-                    let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let r = (packed & 0x3FF) as u16; // 10 bits
-                    let g = ((packed >> 10) & 0x3FF) as u16;
-                    let b = ((packed >> 20) & 0x3FF) as u16;
-                    let a = ((packed >> 30) & 0x3) as u16; // 2 bits
-                                                           // hdr10_to_sdr_bt2390 normalises by 65535.0, so map our
-                                                           // 10-bit and 2-bit channels into the 16-bit space.
-                    u16_data.push(r << 6 | r >> 4); // 10-bit -> 16-bit via bit replication
-                    u16_data.push(g << 6 | g >> 4);
-                    u16_data.push(b << 6 | b >> 4);
-                    u16_data.push(a * 0x5555); // 2-bit -> 16-bit via repeat
-                }
-                hdr10_to_sdr_bt2390(&u16_data, width, height, sdr_white, params)
+                hdr10_to_sdr_bt2390(raw_data, width, height, sdr_white, params)
             }
             HdrFormat::Sdr => {
                 let expected_bytes = pixel_count.saturating_mul(4);
@@ -1181,7 +1193,7 @@ mod tests {
     }
 
     // end-to-end guard for HdrCapture::tonemap's scRGB dispatch: the f16 decode
-    // + routing into scrgb_to_sdr_bt2390. The tonemapping.rs tests cover the
+    // + routing into tonemap_pixels. The tonemapping.rs tests cover the
     // tonemap math directly but bypass this decode/dispatch path, which is the
     // one perf changes here touch. These pin the HDR-safety contract for it.
     #[test]
@@ -1202,6 +1214,26 @@ mod tests {
             "SDR white via tonemap dispatch must stay near-white: {p:?}"
         );
         assert_eq!(p[3], 255, "alpha must be opaque");
+    }
+
+    #[test]
+    fn scrgb_tonemap_clears_nonfinite_channels_before_sampling() {
+        // Keep the finite highlight in the peak calculation, even when
+        // another channel is NaN. Nonfinite alpha must also become zero.
+        let raw = [
+            0x7e00u16, 0x4800, 0xfc00, 0x7c00, 0x4000, 0x4100, 0x4200, 0x3800,
+        ];
+        let clean = [0u16, 0x4800, 0, 0, 0x4000, 0x4100, 0x4200, 0x3800];
+        for height in [1, 8192, 8193] {
+            let render = |words: [u16; 8]| {
+                let row: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+                let bytes = row.repeat(height as usize);
+                HdrCapture::new().tonemap(&bytes, 2, height, HdrFormat::ScRgb, 250.0)
+            };
+            let image = render(raw);
+            assert_eq!(image, render(clean));
+            assert_eq!(image.get_pixel(0, 0)[3], 0);
+        }
     }
 
     #[test]

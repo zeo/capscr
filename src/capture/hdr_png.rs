@@ -354,16 +354,10 @@ mod tests {
             width: 4,
             height: 1,
             format: HdrFormat::Hdr10,
-            data: data.clone(),
+            data,
         };
 
-        let pq_u16: Vec<u16> = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|c| unpack_rgb10a2(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
-            .collect();
-        let sdr = hdr10_to_sdr_bt2390(&pq_u16, 4, 1, 240.0, TonemapParams::default());
+        let sdr = hdr10_to_sdr_bt2390(&bitmap.data, 4, 1, 240.0, TonemapParams::default());
         assert_eq!((sdr.width(), sdr.height()), (4, 1));
         assert_eq!(sdr.get_pixel(0, 0)[0], 0);
         assert!(sdr.get_pixel(1, 0)[0] < sdr.get_pixel(2, 0)[0]);
