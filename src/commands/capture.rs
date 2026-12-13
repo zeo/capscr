@@ -305,6 +305,14 @@ fn run_capture_pipeline_inner(
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    // Only desktop crops still need the frozen pixels. Don't overlap a
+    // fresh monitor capture with a full copy of the selector's desktop.
+    let frozen_frame = frozen_frame.filter(|_| {
+        matches!(
+            selection,
+            SelectionResult::Region(_) | SelectionResult::Window(_)
+        )
+    });
     let (mut image, mut hdr_bitmap, screen_origin): (
         image::RgbaImage,
         Option<crate::capture::HdrBitmap>,
@@ -504,6 +512,9 @@ fn run_capture_pipeline_inner(
         }
     };
 
+    // The crop now owns its pixels. Release the full desktop before waiting
+    // for plugins, staging an editor file, running OCR or copying the result.
+    drop(frozen_frame);
     let state = app_state();
 
     // honour the show_cursor toggle by painting the live cursor into the
@@ -529,6 +540,7 @@ fn run_capture_pipeline_inner(
         }
     }
 
+    drop(frozen_cursor);
     let capture_type = match mode {
         CaptureModeArg::Region | CaptureModeArg::RegionLast => CaptureType::Region,
         CaptureModeArg::Window => CaptureType::Window,
