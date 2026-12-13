@@ -21,7 +21,7 @@ use std::path::Path;
 
 use super::hdr::HdrFormat;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct HdrBitmap {
     pub width: u32,
     pub height: u32,

@@ -919,6 +919,10 @@ fn run_post_action(
 ) -> anyhow::Result<Option<PathBuf>> {
     let config = state.config.lock().unwrap().clone();
 
+    // Only the save worker uses the raw HDR pixels. Move the frame into
+    // that one worker, or release it now if sidecars are disabled.
+    let hdr_bitmap = hdr_bitmap.filter(|_| config.output.preserve_hdr);
+
     // the encode runs on a worker thread; on_saved fires there once the write
     // actually succeeds, so callers announce "saved" only when it's true. a
     // failed write removes the 0-byte placeholder and toasts instead of leaving
@@ -1035,7 +1039,7 @@ fn run_post_action(
             let show = config.ui.show_notifications;
             let path = do_save_async(
                 image.clone(),
-                hdr_bitmap.clone(),
+                hdr_bitmap,
                 app.clone(),
                 Box::new(move |path| {
                     Sound::Screenshot.play_if_enabled(play);
@@ -1047,8 +1051,7 @@ fn run_post_action(
             Ok(Some(path))
         }
         TaskPostAction::Clipboard => {
-            let history_path =
-                do_save_to_history_async(image.clone(), hdr_bitmap.clone(), app.clone());
+            let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
             let clipboard_ok = do_clipboard().is_ok();
             Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
             if config.ui.show_notifications {
@@ -1073,7 +1076,7 @@ fn run_post_action(
             let show = config.ui.show_notifications;
             let path = do_save_async(
                 image.clone(),
-                hdr_bitmap.clone(),
+                hdr_bitmap,
                 app.clone(),
                 Box::new(move |path| {
                     let clipboard_ok = clip_rx.recv().unwrap_or(false);
@@ -1092,8 +1095,7 @@ fn run_post_action(
             Ok(Some(path?))
         }
         TaskPostAction::Upload => {
-            let history_path =
-                do_save_to_history_async(image.clone(), hdr_bitmap.clone(), app.clone());
+            let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
             let (result, destination) = do_upload()?;
             finish_upload(app, &config, &result, destination, history_path.as_deref());
             Sound::Upload.play_if_enabled(config.post_capture.play_sound);
