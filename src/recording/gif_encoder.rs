@@ -129,12 +129,26 @@ enum FrameSink {
     },
 }
 
+// Own the stop sender and wake token together: even a worker parked for an
+// indefinite pause must see shutdown when its owner goes away.
+struct CaptureWorker {
+    stop: Sender<()>,
+    thread: thread::Thread,
+}
+
+impl Drop for CaptureWorker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        self.thread.unpark();
+    }
+}
+
 pub struct GifRecorder {
     state: Arc<Mutex<RecordingState>>,
     settings: RecordingSettings,
     sink: Arc<Mutex<Option<FrameSink>>>,
     stop_reason: Arc<Mutex<Option<StopReason>>>,
-    stop_signal: Option<Sender<()>>,
+    worker: Option<CaptureWorker>,
     // read every tick so the frame can be moved and resized mid-recording
     region: Arc<Mutex<Option<Rectangle>>>,
     paused: Arc<AtomicBool>,
@@ -661,7 +675,7 @@ impl GifRecorder {
             settings,
             sink: Arc::new(Mutex::new(None)),
             stop_reason: Arc::new(Mutex::new(None)),
-            stop_signal: None,
+            worker: None,
             region: Arc::new(Mutex::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
             audio_tracks: Vec::new(),
@@ -692,6 +706,11 @@ impl GifRecorder {
                 pauses.push((at, None));
             } else if let Some(last) = pauses.last_mut() {
                 last.1 = Some(at);
+            }
+        }
+        if !paused {
+            if let Some(worker) = &self.worker {
+                worker.thread.unpark();
             }
         }
     }
@@ -755,7 +774,6 @@ impl GifRecorder {
         *self.stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let (tx, rx): (Sender<()>, Receiver<()>) = channel();
-        self.stop_signal = Some(tx);
 
         // gifs have no audio track; only mp4 recordings pay for the audio taps
         if self.settings.format == RecordingFormat::Mp4 {
@@ -789,7 +807,7 @@ impl GifRecorder {
             .unwrap_or((0, 0));
         let show_cursor = self.settings.show_cursor;
 
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             #[cfg(windows)]
             struct TimerGuard;
             #[cfg(windows)]
@@ -871,7 +889,19 @@ impl GifRecorder {
 
                 clock.update(paused.load(Ordering::SeqCst), Instant::now());
                 if clock.is_paused() {
-                    thread::sleep(Duration::from_millis(20));
+                    // A portal share can end externally even while paused. Keep
+                    // checking PipeWire at the old cadence until it can signal us.
+                    #[cfg(target_os = "linux")]
+                    if matches!(
+                        &direct_source,
+                        Some(crate::capture::RecordingSource::PipeWire(_))
+                    ) {
+                        thread::park_timeout(Duration::from_millis(20));
+                        continue;
+                    }
+                    // unpark leaves a token if resume or stop raced this check.
+                    // Always recheck the flags, including after a spurious wake.
+                    thread::park();
                     continue;
                 }
 
@@ -1113,14 +1143,16 @@ impl GifRecorder {
                 *state_lock = RecordingState::Processing;
             }
         });
+        self.worker = Some(CaptureWorker {
+            stop: tx,
+            thread: worker.thread().clone(),
+        });
 
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        if let Some(tx) = self.stop_signal.take() {
-            let _ = tx.send(());
-        }
+        drop(self.worker.take());
         for track in &self.audio_tracks {
             let _ = track.stop_tx.send(());
         }
@@ -2045,6 +2077,42 @@ mod tests {
 
         assert_eq!(frames, 1);
         assert_eq!(total_cs, 100);
+    }
+
+    #[test]
+    fn paused_capture_wakes_on_resume_stop_and_drop() {
+        for action in ["resume", "stop", "drop"] {
+            let mut recorder = GifRecorder::default();
+            recorder.set_paused(true);
+            let paused = Arc::clone(&recorder.paused);
+            let (stop, rx) = channel();
+            let (ready, started) = channel();
+            let (done, finished) = channel();
+            let worker = thread::spawn(move || {
+                ready.send(()).unwrap();
+                loop {
+                    thread::park();
+                    let stopped = stop_requested(&rx);
+                    if stopped || !paused.load(Ordering::SeqCst) {
+                        done.send(stopped).unwrap();
+                        break;
+                    }
+                }
+            });
+            recorder.worker = Some(CaptureWorker {
+                stop,
+                thread: worker.thread().clone(),
+            });
+            let timeout = Duration::from_secs(3);
+            started.recv_timeout(timeout).unwrap();
+            match action {
+                "resume" => recorder.set_paused(false),
+                "stop" => recorder.stop(),
+                _ => drop(recorder),
+            }
+            assert_eq!(finished.recv_timeout(timeout).unwrap(), action != "resume");
+            worker.join().unwrap();
+        }
     }
 
     #[test]
