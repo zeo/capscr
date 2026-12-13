@@ -603,7 +603,16 @@ fn capture_request_on(
     let buf = reader_thread
         .join()
         .map_err(|_| anyhow!("ScreenShot2 reader thread panicked"))??;
-    let needed = stride as usize * h as usize;
+    decode(buf, w, h, stride, format)
+}
+
+// the buffers kwin writes are native-endian QImage rows. the ARGB32/RGB32
+// family (formats 4/5/6) is byte-order BGRA on little-endian; RGBA8888 (17/18)
+// is already RGBA. rebuild as opaque RGBA8, honouring the row stride.
+fn decode(mut buf: Vec<u8>, w: u32, h: u32, stride: u32, format: u32) -> Result<RgbaImage> {
+    let needed = (stride as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow!("ScreenShot2 buffer size overflow"))?;
     if buf.len() < needed {
         return Err(anyhow!(
             "ScreenShot2 short read: got {} bytes, expected {}",
@@ -611,14 +620,8 @@ fn capture_request_on(
             needed
         ));
     }
-    decode(&buf, w, h, stride, format)
-}
-
-// the buffers kwin writes are native-endian QImage rows. the ARGB32/RGB32
-// family (formats 4/5/6) is byte-order BGRA on little-endian; RGBA8888 (17/18)
-// is already RGBA. rebuild as opaque RGBA8, honouring the row stride.
-fn decode(buf: &[u8], w: u32, h: u32, stride: u32, format: u32) -> Result<RgbaImage> {
-    if stride < w.saturating_mul(4) {
+    let row_bytes = w.saturating_mul(4);
+    if stride < row_bytes {
         return Err(anyhow!(
             "ScreenShot2 stride {stride} is too short for {w} pixels"
         ));
@@ -628,20 +631,27 @@ fn decode(buf: &[u8], w: u32, h: u32, stride: u32, format: u32) -> Result<RgbaIm
         17 | 18 => false,
         _ => return Err(anyhow!("unsupported ScreenShot2 QImage format {format}")),
     };
-    let mut out = RgbaImage::new(w, h);
-    for y in 0..h {
-        let row = &buf[(y * stride) as usize..];
-        for x in 0..w {
-            let p = &row[(x as usize) * 4..];
-            let px = if bgra {
-                [p[2], p[1], p[0], 255]
-            } else {
-                [p[0], p[1], p[2], 255]
-            };
-            out.put_pixel(x, y, image::Rgba(px));
+    // Reuse the pipe reader's buffer. For padded rows the destination
+    // starts no later than its source, so moving top to bottom is safe.
+    let row_bytes = row_bytes as usize;
+    let stride = stride as usize;
+    if row_bytes != stride && row_bytes != 0 {
+        for y in 1..h as usize {
+            let start = y * stride;
+            buf.copy_within(start..start + row_bytes, y * row_bytes);
         }
     }
-    Ok(out)
+    buf.truncate(row_bytes * h as usize);
+    // read_to_end grows geometrically. Don't retain excess capacity in
+    // the returned image during a recording or region selection.
+    buf.shrink_to_fit();
+    for pixel in buf.as_chunks_mut::<4>().0 {
+        if bgra {
+            pixel.swap(0, 2);
+        }
+        pixel[3] = 255;
+    }
+    RgbaImage::from_raw(w, h, buf).ok_or_else(|| anyhow!("ScreenShot2 buffer size mismatch"))
 }
 
 #[cfg(test)]
@@ -650,18 +660,46 @@ mod tests {
 
     #[test]
     fn decodes_padded_argb32_rows() {
-        let raw = [3, 2, 1, 255, 0, 0, 0, 0];
-        let image = decode(&raw, 1, 1, 8, 5).unwrap();
+        let raw = vec![3, 2, 1, 255, 0, 0, 0, 0];
+        let image = decode(raw, 1, 1, 8, 5).unwrap();
         assert_eq!(image.get_pixel(0, 0).0, [1, 2, 3, 255]);
     }
 
     #[test]
+    fn compacts_overlapping_rows_and_ignores_trailing_bytes() {
+        let raw: Vec<u8> = (0..32).collect();
+        for format in [4, 5, 6, 17, 18] {
+            let image = decode(raw.clone(), 2, 3, 9, format).unwrap();
+            assert_eq!(image.as_raw().len(), 24);
+            for (x, y, pixel) in image.enumerate_pixels() {
+                let v = (9 * y + 4 * x) as u8;
+                let expected = if format < 17 {
+                    [v + 2, v + 1, v, 255]
+                } else {
+                    [v, v + 1, v + 2, 255]
+                };
+                assert_eq!(pixel.0, expected);
+            }
+        }
+        assert!(decode(raw[..26].to_vec(), 2, 3, 9, 5).is_err());
+    }
+
+    #[test]
+    fn reuses_tightly_packed_pixels() {
+        let raw = vec![17; 256];
+        let ptr = raw.as_ptr();
+        let image = decode(raw, 8, 8, 32, 5).unwrap();
+        assert_eq!(image.as_raw().as_ptr(), ptr);
+        assert!(image.pixels().all(|p| p.0 == [17, 17, 17, 255]));
+    }
+
+    #[test]
     fn rejects_short_stride() {
-        assert!(decode(&[0; 4], 2, 1, 4, 5).is_err());
+        assert!(decode(vec![0; 4], 2, 1, 4, 5).is_err());
     }
 
     #[test]
     fn rejects_unknown_qimage_format() {
-        assert!(decode(&[0; 4], 1, 1, 4, 99).is_err());
+        assert!(decode(vec![0; 4], 1, 1, 4, 99).is_err());
     }
 }
