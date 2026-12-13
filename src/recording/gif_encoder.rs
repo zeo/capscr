@@ -1027,10 +1027,9 @@ impl GifRecorder {
                                         .checked_add(height)
                                         .is_some_and(|bottom| bottom <= image.height());
                                 if fits {
-                                    return Ok(image::imageops::crop_imm(
+                                    return Ok(crate::capture::crop_rgba(
                                         &image, local_x, local_y, width, height,
-                                    )
-                                    .to_image());
+                                    ));
                                 }
                             }
                         }
@@ -1046,7 +1045,7 @@ impl GifRecorder {
                         if !fits {
                             return Err(anyhow!("Region extends beyond the captured desktop"));
                         }
-                        Ok(image::imageops::crop_imm(&full, x, y, width, height).to_image())
+                        Ok(crate::capture::crop_rgba(&full, x, y, width, height))
                     };
 
                     if let Some(img) = direct {
