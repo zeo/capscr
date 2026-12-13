@@ -688,15 +688,9 @@ impl WasmPlugin {
         if ptr <= 0 {
             return Err(anyhow!("capscr_alloc returned {ptr} (out of memory?)"));
         }
-        // Check the whole range before writing, just like Memory::write. Pack
-        // directly into the guest to avoid a second full-frame buffer per hook.
+        // Pack directly into the guest to avoid a second full-frame buffer.
         {
-            let blob = self
-                .memory
-                .data_mut(&mut *store)
-                .get_mut(ptr as usize..)
-                .and_then(|tail| tail.get_mut(..len as usize))
-                .ok_or_else(|| anyhow!("memory write: out of bounds memory access"))?;
+            let blob = guest_payload(self.memory.data_mut(&mut *store), ptr, len)?;
             blob[..4].copy_from_slice(&image.width().to_le_bytes());
             blob[4..8].copy_from_slice(&image.height().to_le_bytes());
             blob[8..12].copy_from_slice(&(mode as u32).to_le_bytes());
@@ -764,9 +758,12 @@ impl WasmPlugin {
             .alloc
             .as_ref()
             .ok_or_else(|| anyhow!("plugin '{}' has no capscr_alloc export", self.id))?;
-        let blob = upload_blob(file_name, mime, data);
-        let len =
-            i32::try_from(blob.len()).map_err(|_| anyhow!("upload too large for the guest"))?;
+        let len = 8usize
+            .checked_add(file_name.len())
+            .and_then(|n| n.checked_add(mime.len()))
+            .and_then(|n| n.checked_add(data.len()))
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| anyhow!("upload too large for the guest"))?;
 
         let mut store = self
             .store
@@ -784,9 +781,17 @@ impl WasmPlugin {
         if ptr <= 0 {
             return Err(anyhow!("capscr_alloc returned {ptr} (out of memory?)"));
         }
-        self.memory
-            .write(&mut *store, ptr as usize, &blob)
-            .map_err(|e| anyhow!("memory write: {e}"))?;
+        // [name_len:u32 LE][name][mime_len:u32 LE][mime][file bytes].
+        // Don't keep another copy of the file alive while the hook runs.
+        {
+            use std::io::Write;
+            let mut blob = guest_payload(self.memory.data_mut(&mut *store), ptr, len)?;
+            for field in [file_name.as_bytes(), mime.as_bytes()] {
+                blob.write_all(&(field.len() as u32).to_le_bytes())?;
+                blob.write_all(field)?;
+            }
+            blob.copy_from_slice(data);
+        }
         store.data_mut().uploading = true;
         let ret = hook.call(&mut *store, (ptr, len));
         store.data_mut().uploading = false;
@@ -806,15 +811,12 @@ impl WasmPlugin {
     }
 }
 
-/// `[name_len:u32 LE][name][mime_len:u32 LE][mime][file bytes]`
-fn upload_blob(file_name: &str, mime: &str, data: &[u8]) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(8 + file_name.len() + mime.len() + data.len());
-    for field in [file_name.as_bytes(), mime.as_bytes()] {
-        blob.extend_from_slice(&(field.len() as u32).to_le_bytes());
-        blob.extend_from_slice(field);
-    }
-    blob.extend_from_slice(data);
-    blob
+/// Check the whole payload before writing even its header, as Memory::write does.
+fn guest_payload(memory: &mut [u8], ptr: i32, len: i32) -> Result<&mut [u8]> {
+    memory
+        .get_mut(ptr as usize..)
+        .and_then(|tail| tail.get_mut(..len as usize))
+        .ok_or_else(|| anyhow!("memory write: out of bounds memory access"))
 }
 
 fn parse_upload_reply(reply: &[u8]) -> Result<crate::upload::UploadResult> {
@@ -1532,12 +1534,33 @@ mod tests {
 
     #[test]
     fn upload_blob_prefixes_name_and_mime() {
-        let blob = upload_blob("a.gif", "image/gif", b"GIF89a");
+        let (_d, p) = load_upload_plugin(
+            &upload_wat(r#"{"url":"https://files.example/a.gif"}"#, 0),
+            &["destination"],
+        );
+        p.call_upload_hook("a.gif", "image/gif", b"GIF89a").unwrap();
+        let store = p.store.lock().unwrap();
+        let blob = &p.memory.data(&*store)[1024..1052];
         assert_eq!(&blob[..4], &5u32.to_le_bytes());
         assert_eq!(&blob[4..9], b"a.gif");
         assert_eq!(&blob[9..13], &9u32.to_le_bytes());
         assert_eq!(&blob[13..22], b"image/gif");
         assert_eq!(&blob[22..], b"GIF89a");
+    }
+
+    #[test]
+    fn upload_checks_room_for_file_before_writing_metadata() {
+        let (_d, p) = load_upload_plugin(
+            &upload_wat(r#"{"url":"https://files.example/a.gif"}"#, 0),
+            &["destination"],
+        );
+        let error = p
+            .call_upload_hook("a.gif", "image/gif", &vec![0; 65536])
+            .unwrap_err();
+        assert_eq!(error.to_string(), "memory write: out of bounds memory access");
+        let store = p.store.lock().unwrap();
+        assert_eq!(&p.memory.data(&*store)[1024..1046], &[0; 22]);
+        assert!(!store.data().uploading);
     }
 
     fn call_sample_capture(p: &WasmPlugin) -> CaptureOutcome {
