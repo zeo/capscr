@@ -232,7 +232,7 @@ impl HdrCapture {
             return Ok((self.capture_sdr_fallback_at(target)?, None));
         }
 
-        let (raw_data, width, height, format) = self.capture_raw(target).map_err(|e| {
+        let (mut raw_data, width, height, format) = self.capture_raw(target).map_err(|e| {
             tracing::warn!("capture_with_hdr_at: capture_raw failed — falling back: {e:#}");
             e
         })?;
@@ -253,7 +253,7 @@ impl HdrCapture {
             height,
             format,
         );
-        let sdr_img = self.tonemap(&raw_data, width, height, format, sdr_white);
+        let sdr_img = self.tonemap(&mut raw_data, width, height, format, sdr_white);
         let hdr_bitmap = if matches!(format, HdrFormat::Sdr) {
             None
         } else {
@@ -300,9 +300,11 @@ impl HdrCapture {
         capture.capture()
     }
 
+    // Keep the original HDR bytes for the optional sidecar. A valid SDR
+    // fallback has no sidecar, so its buffer becomes the output image.
     fn tonemap(
         &self,
-        raw_data: &[u8],
+        raw_data: &mut Vec<u8>,
         width: u32,
         height: u32,
         format: HdrFormat,
@@ -390,17 +392,14 @@ impl HdrCapture {
                 if raw_data.len() < expected_bytes {
                     return RgbaImage::new(width, height);
                 }
-                let mut result = RgbaImage::new(width, height);
-                for (i, pixel) in raw_data.as_chunks::<4>().0.iter().enumerate() {
-                    if i >= pixel_count {
-                        break;
-                    }
-                    let x = (i as u32) % width;
-                    let y = (i as u32) / width;
-                    // DXGI_FORMAT_B8G8R8A8_UNORM is BGRA, swap R and B to match RGBA output
-                    result.put_pixel(x, y, image::Rgba([pixel[2], pixel[1], pixel[0], pixel[3]]));
+                // DXGI_FORMAT_B8G8R8A8_UNORM, already tightly packed.
+                let mut rgba = std::mem::take(raw_data);
+                rgba.truncate(expected_bytes);
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
                 }
-                result
+                RgbaImage::from_raw(width, height, rgba)
+                    .expect("validated SDR frame dimensions and byte count")
             }
         }
     }
@@ -1192,6 +1191,33 @@ mod tests {
         assert!(!info.is_hdr_enabled);
     }
 
+    #[test]
+    fn sdr_fallback_reuses_packed_bytes_and_preserves_alpha() {
+        let render = |data: &mut Vec<u8>| HdrCapture::new().tonemap(data, 2, 2, HdrFormat::Sdr, 80.0);
+        let expected = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+        for len in [16, 21] {
+            let mut raw: Vec<u8> = (0..len).collect();
+            let ptr = raw.as_ptr();
+            let image = render(&mut raw);
+            assert_eq!(image.as_raw().as_ptr(), ptr);
+            assert_eq!(image.as_raw(), &expected);
+        }
+        let mut short = vec![255; 15];
+        assert_eq!(render(&mut short), RgbaImage::new(2, 2));
+    }
+
+    #[test]
+    fn tonemap_preserves_packed_hdr_for_sidecars() {
+        for format in [HdrFormat::Hdr10, HdrFormat::ScRgb] {
+            let mut bytes: Vec<u8> = (1..=32).collect();
+            let original = bytes.clone();
+            let ptr = bytes.as_ptr();
+            let _ = HdrCapture::new().tonemap(&mut bytes, 2, 2, format, 250.0);
+            assert_eq!(bytes.as_ptr(), ptr);
+            assert_eq!(bytes, original);
+        }
+    }
+
     // end-to-end guard for HdrCapture::tonemap's scRGB dispatch: the f16 decode
     // + routing into tonemap_pixels. The tonemapping.rs tests cover the
     // tonemap math directly but bypass this decode/dispatch path, which is the
@@ -1207,7 +1233,7 @@ mod tests {
         for _ in 0..4 {
             raw.extend_from_slice(&px);
         }
-        let img = HdrCapture::new().tonemap(&raw, 2, 2, HdrFormat::ScRgb, 250.0);
+        let img = HdrCapture::new().tonemap(&mut raw, 2, 2, HdrFormat::ScRgb, 250.0);
         let p = img.get_pixel(0, 0);
         assert!(
             p[0] >= 245 && p[1] >= 245 && p[2] >= 245,
@@ -1227,8 +1253,8 @@ mod tests {
         for height in [1, 8192, 8193] {
             let render = |words: [u16; 8]| {
                 let row: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
-                let bytes = row.repeat(height as usize);
-                HdrCapture::new().tonemap(&bytes, 2, height, HdrFormat::ScRgb, 250.0)
+                let mut bytes = row.repeat(height as usize);
+                HdrCapture::new().tonemap(&mut bytes, 2, height, HdrFormat::ScRgb, 250.0)
             };
             let image = render(raw);
             assert_eq!(image, render(clean));
@@ -1238,8 +1264,8 @@ mod tests {
 
     #[test]
     fn scrgb_tonemap_dispatch_keeps_black_black() {
-        let raw = vec![0u8; 2 * 2 * 8]; // all-zero scRGB 2x2 (8 bytes/pixel)
-        let img = HdrCapture::new().tonemap(&raw, 2, 2, HdrFormat::ScRgb, 250.0);
+        let mut raw = vec![0u8; 2 * 2 * 8]; // all-zero scRGB 2x2 (8 bytes/pixel)
+        let img = HdrCapture::new().tonemap(&mut raw, 2, 2, HdrFormat::ScRgb, 250.0);
         let p = img.get_pixel(0, 0);
         assert_eq!(
             [p[0], p[1], p[2]],
