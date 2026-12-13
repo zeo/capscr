@@ -289,8 +289,9 @@ pub fn window_closed(label: &str) {
             .editor_close_guarded
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    #[cfg(target_os = "linux")]
-    forget_pin_position(label);
+    if label.starts_with("pin_") {
+        forget_pin(label, app_state());
+    }
 }
 
 // record what the OS actually dropped so upload_file can trust the path the

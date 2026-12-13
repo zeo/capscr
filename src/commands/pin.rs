@@ -11,15 +11,15 @@ pub fn pin_image(path: String, app: AppHandle, state: &AppState) -> Result<(), S
         return Err("Path is outside the allowed directories".into());
     }
     let path = canonical.to_string_lossy().to_string();
-    let label = format!("pin_{}", Uuid::new_v4());
-
-    state
-        .pinned_images
-        .lock()
-        .unwrap()
-        .insert(label.clone(), path);
-
     let windows = app.windows().ok_or("the app is not running yet")?;
+    let label = format!("pin_{}", Uuid::new_v4());
+    {
+        let mut images = state.pinned_images.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = images.entry(label.clone()) else {
+            return Err("the pin window is already open".into());
+        };
+        slot.insert(path);
+    }
     // its page shows the window once the image has loaded and sized it
     windows.open(WindowConfig {
         label: label.clone(),
@@ -78,9 +78,10 @@ static PIN_POSITIONS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-// drop a pin's tracked position when its window goes away
-#[cfg(target_os = "linux")]
-pub(crate) fn forget_pin_position(label: &str) {
+// Keep the path through page reloads, but not after the window has closed.
+pub(crate) fn forget_pin(label: &str, state: &AppState) {
+    state.pinned_images.lock().unwrap().remove(label);
+    #[cfg(target_os = "linux")]
     PIN_POSITIONS.lock().unwrap().remove(label);
 }
 
@@ -114,4 +115,34 @@ pub fn pin_move_by(label: String, dx: i32, dy: i32, app: AppHandle) -> Result<()
 
 pub fn get_pinned_image_path(label: String, state: &AppState) -> Option<String> {
     state.pinned_images.lock().unwrap().get(&label).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_a_pin_releases_only_that_window() {
+        let state = AppState::new(Config::default());
+        let path = "same-image.png";
+        for label in ["pin_a", "pin_b"] {
+            state
+                .pinned_images
+                .lock()
+                .unwrap()
+                .insert(label.into(), path.into());
+        }
+        #[cfg(target_os = "linux")]
+        PIN_POSITIONS.lock().unwrap().insert("pin_a".into(), (1, 2));
+
+        forget_pin("pin_a", &state);
+        forget_pin("pin_a", &state);
+        assert!(get_pinned_image_path("pin_a".into(), &state).is_none());
+        #[cfg(target_os = "linux")]
+        assert!(!PIN_POSITIONS.lock().unwrap().contains_key("pin_a"));
+        assert_eq!(
+            get_pinned_image_path("pin_b".into(), &state).as_deref(),
+            Some(path)
+        );
+    }
 }
