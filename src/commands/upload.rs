@@ -129,7 +129,7 @@ pub(crate) async fn upload_path(
         let _pending_mutation = pending_mutation;
         let (bytes, mime, file_name) = read_upload_file(&source)?;
         crate::upload::shared_uploader()
-            .and_then(|uploader| uploader.upload_raw(&bytes, mime, &file_name, &service))
+            .and_then(|uploader| uploader.upload_raw(bytes, mime, &file_name, &service))
             .map_err(|e| e.to_string())
     })
     .await

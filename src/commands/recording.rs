@@ -997,7 +997,7 @@ fn apply_gif_post_action(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("capture.gif");
-                match uploader.upload_raw(&bytes, mime, file_name, &service) {
+                match uploader.upload_raw(bytes, mime, file_name, &service) {
                     Ok(result) => {
                         finish_upload(&app2, &cfg, &result, service.label(), Some(&path));
                         Sound::Upload.play_if_enabled(cfg.post_capture.play_sound);

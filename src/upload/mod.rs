@@ -2,7 +2,9 @@ pub mod known_hosts;
 pub mod records;
 
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
 use image::RgbaImage;
+use reqwest::blocking::multipart::{Form, Part};
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -59,14 +61,22 @@ impl UploadData {
         }
     }
 
-    fn checked(&self) -> Result<&[u8]> {
+    fn into_checked(self) -> Result<Bytes> {
         let size = match self {
-            Self::Bytes(data) if data.len() <= MAX_UPLOAD_SIZE => return Ok(data),
+            Self::Bytes(data) if data.len() <= MAX_UPLOAD_SIZE => return Ok(data.into()),
             Self::Bytes(data) => data.len() as u64,
-            Self::TooLarge(size) => *size,
+            Self::TooLarge(size) => size,
         };
         Err(anyhow!("Upload too large ({size} bytes)"))
     }
+}
+
+// Every attempt needs a fresh reader, not another copy of the whole upload.
+// Retain the known length so reqwest computes the same multipart Content-Length.
+fn multipart_file(data: &Bytes, mime: &str, file_name: &str) -> reqwest::Result<Part> {
+    Part::reader_with_length(Cursor::new(data.clone()), data.len() as u64)
+        .file_name(file_name.to_string())
+        .mime_str(mime)
 }
 
 const UPLOAD_TIMEOUT_SECS: u64 = 60;
@@ -444,17 +454,17 @@ impl ImageUploader {
 
     pub fn upload(&self, image: &RgbaImage, service: &UploadService) -> Result<UploadResult> {
         let png_data = UploadData::Bytes(self.encode_png(image)?);
-        self.upload_raw(&png_data, "image/png", "screenshot.png", service)
+        self.upload_raw(png_data, "image/png", "screenshot.png", service)
     }
 
     pub(crate) fn upload_raw(
         &self,
-        input: &UploadData,
+        input: UploadData,
         mime: &str,
         file_name: &str,
         service: &UploadService,
     ) -> Result<UploadResult> {
-        let data = input.checked()?;
+        let data = input.into_checked()?;
         // retry transient network failures up to 3 times with exponential
         // backoff (300ms, 600ms). HTTP-status errors and parser errors are
         // NOT retried — those indicate a real problem at the destination,
@@ -465,15 +475,15 @@ impl ImageUploader {
         for attempt in 0..attempts {
             let result = match service {
                 UploadService::Imgur => {
-                    self.upload_imgur(data, mime, file_name, BUILTIN_IMGUR_CLIENT_ID)
+                    self.upload_imgur(&data, mime, file_name, BUILTIN_IMGUR_CLIENT_ID)
                 }
                 UploadService::ImgurWithClientId(cid) => {
-                    self.upload_imgur(data, mime, file_name, cid)
+                    self.upload_imgur(&data, mime, file_name, cid)
                 }
-                UploadService::Custom(config) => self.upload_custom(data, mime, file_name, config),
-                UploadService::Sftp(target) => upload_sftp(data, file_name, target),
-                UploadService::S3(target) => upload_s3(data, file_name, target),
-                UploadService::Plugin(id) => upload_plugin(id, data, mime, file_name),
+                UploadService::Custom(config) => self.upload_custom(&data, mime, file_name, config),
+                UploadService::Sftp(target) => upload_sftp(&data, file_name, target),
+                UploadService::S3(target) => upload_s3(&data, file_name, target),
+                UploadService::Plugin(id) => upload_plugin(id, &data, mime, file_name),
             };
             match result {
                 Ok(r) => return Ok(r),
@@ -507,17 +517,12 @@ impl ImageUploader {
 
     fn upload_imgur(
         &self,
-        data: &[u8],
+        data: &Bytes,
         mime: &str,
         file_name: &str,
         client_id: &str,
     ) -> Result<UploadResult> {
-        let form = reqwest::blocking::multipart::Form::new().part(
-            "image",
-            reqwest::blocking::multipart::Part::bytes(data.to_vec())
-                .file_name(file_name.to_string())
-                .mime_str(mime)?,
-        );
+        let form = Form::new().part("image", multipart_file(data, mime, file_name)?);
 
         let response = self
             .client
@@ -603,7 +608,7 @@ impl ImageUploader {
 
     fn upload_custom(
         &self,
-        data: &[u8],
+        data: &Bytes,
         mime: &str,
         file_name: &str,
         config: &CustomUploader,
@@ -620,11 +625,9 @@ impl ImageUploader {
         Self::validate_form_name(&config.file_form_name)?;
         Self::validate_response_path(&config.response_url_path)?;
 
-        let form = reqwest::blocking::multipart::Form::new().part(
+        let form = Form::new().part(
             config.file_form_name.clone(),
-            reqwest::blocking::multipart::Part::bytes(data.to_vec())
-                .file_name(file_name.to_string())
-                .mime_str(mime)?,
+            multipart_file(data, mime, file_name)?,
         );
 
         let response = self
@@ -2180,14 +2183,37 @@ mod tests {
                 let input = &b"abcdefg"[..size];
                 let data = UploadData::read_from(input, hint, 4).unwrap();
                 if size <= 4 {
-                    assert_eq!(data.checked().unwrap(), input);
+                    assert_eq!(data.into_checked().unwrap(), input);
                 } else {
                     assert_eq!(
-                        data.checked().unwrap_err().to_string(),
+                        data.into_checked().unwrap_err().to_string(),
                         format!("Upload too large ({size} bytes)")
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn multipart_attempts_share_the_payload_and_restart_at_zero() {
+        let payload = [0, 0xff, 13, 10, 0x80];
+        let bytes = payload.to_vec();
+        let storage = bytes.as_ptr();
+        let data = UploadData::Bytes(bytes).into_checked().unwrap();
+        assert_eq!(data.as_ptr(), storage);
+        let form = || {
+            Form::new().part(
+                "image",
+                multipart_file(&data, "image/png", "shot.png").unwrap(),
+            )
+        };
+        let attempts = [form(), form()];
+        drop(data);
+        for attempt in attempts {
+            let mut body = Vec::new();
+            attempt.into_reader().read_to_end(&mut body).unwrap();
+            let start = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert_eq!(&body[start..start + payload.len()], &payload);
         }
     }
 
@@ -2280,7 +2306,8 @@ mod tests {
             request_url: "http://insecure.example.com".to_string(),
             ..Default::default()
         };
-        let result = uploader.upload_custom(&[0u8; 100], "image/png", "test.png", &config);
+        let data = Bytes::from_static(&[0u8; 100]);
+        let result = uploader.upload_custom(&data, "image/png", "test.png", &config);
         assert!(result.is_err());
     }
 
