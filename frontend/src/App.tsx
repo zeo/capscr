@@ -150,14 +150,11 @@ function Hub() {
 
   let nextId = 1;
   const unlisteners: Unlisten[] = [];
-  const toastTimers: ReturnType<typeof setTimeout>[] = [];
 
   // cap so error storms (network down, upload retry loops, etc.) can't pile
   // up unbounded DOM nodes — anything older than the cap is silently dropped.
   const MAX_TOASTS = 8;
   const MAX_UPLOADS = 6;
-
-  onCleanup(() => toastTimers.forEach(clearTimeout));
 
   const pushToast = (kind: string, msg: string) => {
     const id = nextId++;
@@ -165,9 +162,6 @@ function Hub() {
       const next = [...cur, { id, kind, msg }];
       return next.length > MAX_TOASTS ? next.slice(-MAX_TOASTS) : next;
     });
-    toastTimers.push(setTimeout(() => {
-      setToasts((cur) => cur.filter((t) => t.id !== id));
-    }, 6000));
   };
 
   const history = createCaptureHistory(
@@ -1026,28 +1020,33 @@ function Hub() {
             )}
           </For>
           <For each={toasts()}>
-            {(t) => (
-              <output
-                class="toast"
-                data-kind={t.kind}
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-              >
-                <span class="toast-kind">{t.kind}</span>
-                <span class="toast-msg">{t.msg}</span>
-                <button
-                  type="button"
-                  class="toast-close"
-                  aria-label="dismiss"
-                  onClick={() =>
-                    setToasts((cur) => cur.filter((x) => x.id !== t.id))
-                  }
+            {(t) => {
+              // Give each row ownership of its timeout. Eviction, dismissal
+              // and hub teardown then cancel it along with the row.
+              const dismiss = () => setToasts((cur) => cur.filter((x) => x.id !== t.id));
+              const timer = setTimeout(dismiss, 6000);
+              onCleanup(() => clearTimeout(timer));
+              return (
+                <output
+                  class="toast"
+                  data-kind={t.kind}
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
                 >
-                  ×
-                </button>
-              </output>
-            )}
+                  <span class="toast-kind">{t.kind}</span>
+                  <span class="toast-msg">{t.msg}</span>
+                  <button
+                    type="button"
+                    class="toast-close"
+                    aria-label="dismiss"
+                    onClick={dismiss}
+                  >
+                    ×
+                  </button>
+                </output>
+              );
+            }}
           </For>
         </div>
       </Show>
