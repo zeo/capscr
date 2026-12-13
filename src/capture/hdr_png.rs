@@ -16,7 +16,7 @@
 use anyhow::{anyhow, Result};
 use png::chunk::ChunkType;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufReader, BufWriter, Read, Seek};
 use std::path::Path;
 
 use super::hdr::HdrFormat;
@@ -221,8 +221,10 @@ fn hlg_oetf(e: f32) -> f32 {
 /// probe a PNG for a `cICP` chunk that signals HDR. Used by the editor to
 /// detect HDR captures it shouldn't quietly downgrade to SDR on save.
 pub fn read_cicp(path: &Path) -> Option<CicpInfo> {
-    let bytes = std::fs::read(path).ok()?;
-    parse_cicp(&bytes)
+    // The editor probes both the base image and its possible HDR sidecar
+    // before loading the pixels. A short prefix covers the usual IHDR and
+    // cICP or IDAT headers, even on a multi-megabyte capture.
+    parse_cicp(BufReader::new(File::open(path).ok()?))
 }
 
 // colour primaries, transfer, matrix and full-range flag, in chunk order
@@ -236,38 +238,57 @@ impl CicpInfo {
     }
 }
 
-fn parse_cicp(bytes: &[u8]) -> Option<CicpInfo> {
-    // PNG signature is 8 bytes. After that: length(4) | type(4) | data(N) | crc(4).
-    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+fn parse_cicp(mut reader: impl Read + Seek) -> Option<CicpInfo> {
+    let mut header = [0; 8];
+    reader.read_exact(&mut header).ok()?;
+    if &header != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
-    let mut i = 8;
-    while i + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-        let typ = &bytes[i + 4..i + 8];
-        let data_start = i + 8;
-        let data_end = data_start.checked_add(len)?;
-        if data_end + 4 > bytes.len() {
-            return None;
-        }
-        if typ == b"cICP" {
-            if len < 4 {
-                return None;
+    loop {
+        reader.read_exact(&mut header).ok()?;
+        let len = i64::from(u32::from_be_bytes(header[..4].try_into().ok()?));
+        match &header[4..] {
+            b"IDAT" | b"IEND" => return None,
+            b"cICP" => {
+                if len < 4 {
+                    return None;
+                }
+                let mut tag = [0; 4];
+                reader.read_exact(&mut tag).ok()?;
+                // As before, accept extra payload but require the whole
+                // chunk, including the CRC. Seeking alone can pass EOF.
+                reader.seek_relative(len - 4).ok()?;
+                reader.read_exact(&mut [0; 4]).ok()?;
+                return Some(CicpInfo(tag));
             }
-            return Some(CicpInfo(bytes[data_start..data_start + 4].try_into().ok()?));
+            _ => reader.seek_relative(len + 4).ok()?, // payload + CRC
         }
-        if typ == b"IDAT" || typ == b"IEND" {
-            // cICP must appear before IDAT; if we hit IDAT we're done.
-            return None;
-        }
-        i = data_end + 4; // skip CRC
     }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cicp_probe_stops_at_image_data() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x04IDATdata____\0\0\0\x04cICP\x09\x10\0\x01____";
+        let mut reader = std::io::Cursor::new(png);
+        assert!(parse_cicp(&mut reader).is_none());
+        assert_eq!(reader.position(), 16);
+    }
+
+    #[test]
+    fn cicp_probe_requires_a_complete_chunk() {
+        // Skip an ancillary chunk, then allow an extra byte in the cICP
+        // payload. The four placeholders after each payload stand in for CRCs.
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x01teXtA____\0\0\0\x05cICP\x09\x12\0\x01B____";
+        for end in 0..png.len() {
+            assert!(parse_cicp(std::io::Cursor::new(&png[..end])).is_none());
+        }
+        let info = parse_cicp(std::io::Cursor::new(png)).unwrap();
+        assert_eq!(info.0, [9, 18, 0, 1]);
+    }
 
     #[test]
     fn unpack_widens_full_range() {
