@@ -693,22 +693,55 @@ pub(crate) fn apply_output_transform(
     transform: wayland_client::protocol::wl_output::Transform,
 ) -> RgbaImage {
     use wayland_client::protocol::wl_output::Transform;
+    // A banded pass pays off on large frames or when it can fuse the
+    // horizontal reflection. Keep the simple rotations for smaller inputs.
+    let large = u64::from(frame.width()) * u64::from(frame.height()) >= 4_000_000;
     match transform {
+        Transform::_90 if large => transpose_output(&frame, true, false),
+        Transform::_270 if large => transpose_output(&frame, false, true),
         Transform::_90 => image::imageops::rotate90(&frame),
-        Transform::_180 => image::imageops::rotate180(&frame),
         Transform::_270 => image::imageops::rotate270(&frame),
+        Transform::Flipped90 => transpose_output(&frame, true, true),
+        Transform::Flipped270 => transpose_output(&frame, false, false),
+        Transform::_180 => image::imageops::rotate180(&frame),
         Transform::Flipped => image::imageops::flip_horizontal(&frame),
-        Transform::Flipped90 => image::imageops::rotate90(&image::imageops::flip_horizontal(&frame)),
         Transform::Flipped180 => {
             image::imageops::rotate180(&image::imageops::flip_horizontal(&frame))
-        }
-        Transform::Flipped270 => {
-            image::imageops::rotate270(&image::imageops::flip_horizontal(&frame))
         }
         _ => frame,
     }
 }
 
+// Quarter-turns, including reflection before rotation, are transposes with
+// a choice of row and column direction. Work on a band of source rows at
+// a time to keep adjacent source pixels hot and write contiguous runs.
+#[cfg(target_os = "linux")]
+fn transpose_output(frame: &RgbaImage, reverse_x: bool, reverse_y: bool) -> RgbaImage {
+    use image::GenericImageView;
+
+    let mut output = frame.buffer_with_dimensions(frame.height(), frame.width());
+    let width = frame.width() as usize;
+    let height = frame.height() as usize;
+    if width == 0 || height == 0 {
+        return output;
+    }
+    let src = frame.as_raw().as_chunks::<4>().0;
+    let dst = output.as_mut().as_chunks_mut::<4>().0;
+    const ROWS: usize = 16;
+    for start in (0..height).step_by(ROWS) {
+        let end = (start + ROWS).min(height);
+        let column = if reverse_x { height - end } else { start };
+        for x in 0..width {
+            let row = if reverse_y { width - 1 - x } else { x };
+            let first = row * height + column;
+            for (i, pixel) in dst[first..first + (end - start)].iter_mut().enumerate() {
+                let y = if reverse_x { end - 1 - i } else { start + i };
+                *pixel = src[y * width + x];
+            }
+        }
+    }
+    output
+}
 
 // cli diagnostic behind --wayland-diag: report what the desktop offers and
 // run every still source once per output, so a single command shows which
@@ -1122,6 +1155,35 @@ pub fn capture_one_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_transform_preserves_every_pixel_and_color_space() {
+        use image::imageops::{flip_horizontal, rotate180, rotate270, rotate90};
+        use wayland_client::protocol::wl_output::Transform;
+
+        let mut frame = RgbaImage::from_fn(29, 37, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x * y) as u8])
+        });
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        // Exercise both large-frame branches on a small, unaligned tile.
+        assert_eq!(transpose_output(&frame, true, false), rotate90(&frame));
+        assert_eq!(transpose_output(&frame, false, true), rotate270(&frame));
+        let flipped = flip_horizontal(&frame);
+        for (transform, expected) in [
+            (Transform::_90, rotate90(&frame)),
+            (Transform::_180, rotate180(&frame)),
+            (Transform::_270, rotate270(&frame)),
+            (Transform::Flipped90, rotate90(&flipped)),
+            (Transform::Flipped180, rotate180(&flipped)),
+            (Transform::Flipped270, rotate270(&flipped)),
+            (Transform::Flipped, flipped),
+        ] {
+            let actual = apply_output_transform(frame.clone(), transform);
+            assert_eq!(actual.color_space(), expected.color_space());
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
