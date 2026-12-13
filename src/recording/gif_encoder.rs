@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -143,12 +143,47 @@ impl Drop for CaptureWorker {
     }
 }
 
+// Single monitor, multiple producers. A capture can finish even before its
+// monitor starts, so retain a wake until the monitor checks the app state.
+#[derive(Default)]
+pub(crate) struct RecordingWake {
+    pending: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl RecordingWake {
+    pub(crate) fn notify(&self) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.ready.notify_one();
+    }
+
+    pub(crate) fn wait(&self) {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .ready
+            .wait_while(pending, |ready| !*ready)
+            .unwrap_or_else(|e| e.into_inner());
+        *pending = false;
+    }
+}
+
+// This identity survives moves out of and back into the app's slot on
+// failed quit. Two starts of the same task never share recorder state.
+pub(crate) struct RecordingSession(Arc<Mutex<RecordingState>>);
+
+impl RecordingSession {
+    pub(crate) fn owns(&self, recorder: &GifRecorder) -> bool {
+        Arc::ptr_eq(&self.0, &recorder.state)
+    }
+}
+
 pub struct GifRecorder {
     state: Arc<Mutex<RecordingState>>,
     settings: RecordingSettings,
     sink: Arc<Mutex<Option<FrameSink>>>,
     stop_reason: Arc<Mutex<Option<StopReason>>>,
     worker: Option<CaptureWorker>,
+    monitor: Option<Arc<RecordingWake>>,
     // read every tick so the frame can be moved and resized mid-recording
     region: Arc<Mutex<Option<Rectangle>>>,
     paused: Arc<AtomicBool>,
@@ -670,7 +705,13 @@ fn save_gif_ffmpeg(
 
 impl GifRecorder {
     pub fn new(settings: RecordingSettings) -> Self {
+        // On automatic stops, finalization stops the audio taps. Keep the
+        // existing cadence for these recordings: a shorter track can trim the
+        // video too when ffmpeg muxes with -shortest.
+        let has_audio = settings.format == RecordingFormat::Mp4
+            && (settings.record_audio || settings.record_mic);
         Self {
+            monitor: (!has_audio).then(Arc::default),
             state: Arc::new(Mutex::new(RecordingState::Idle)),
             settings,
             sink: Arc::new(Mutex::new(None)),
@@ -713,6 +754,14 @@ impl GifRecorder {
                 worker.thread.unpark();
             }
         }
+    }
+
+    pub(crate) fn session(&self) -> RecordingSession {
+        RecordingSession(Arc::clone(&self.state))
+    }
+
+    pub(crate) fn monitor(&self) -> Option<Arc<RecordingWake>> {
+        self.monitor.clone()
     }
 
     #[allow(dead_code)]
@@ -788,6 +837,7 @@ impl GifRecorder {
         }
 
         let state = Arc::clone(&self.state);
+        let monitor = self.monitor();
         let sink = Arc::clone(&self.sink);
         let stop_reason = Arc::clone(&self.stop_reason);
         let fps = self.settings.fps.max(1);
@@ -1142,6 +1192,9 @@ impl GifRecorder {
             if let Ok(mut state_lock) = state.lock() {
                 *state_lock = RecordingState::Processing;
             }
+            if let Some(wake) = monitor {
+                wake.notify();
+            }
         });
         self.worker = Some(CaptureWorker {
             stop: tx,
@@ -1474,6 +1527,11 @@ impl Drop for GifRecorder {
         // interval; each audio track joins its writer and removes its wav when
         // dropped, which covers save_mp4's early error returns too
         self.stop();
+        // Quit can take and save the recorder itself, even when the last
+        // frame did not drain before its deadline.
+        if let Some(wake) = &self.monitor {
+            wake.notify();
+        }
     }
 }
 
@@ -2077,6 +2135,59 @@ mod tests {
 
         assert_eq!(frames, 1);
         assert_eq!(total_cs, 100);
+    }
+
+    #[test]
+    fn silent_monitor_retains_early_and_coalesced_wakes() {
+        let recorder = GifRecorder::default();
+        let wake = recorder.monitor().unwrap();
+        wake.notify();
+        wake.notify();
+        let (done, finished) = channel();
+        let monitor = thread::spawn(move || {
+            wake.wait();
+            done.send(()).unwrap();
+            wake.wait();
+            done.send(()).unwrap();
+        });
+        let timeout = Duration::from_secs(3);
+        finished.recv_timeout(timeout).unwrap();
+        assert_eq!(finished.try_recv(), Err(TryRecvError::Empty));
+        drop(recorder);
+        finished.recv_timeout(timeout).unwrap();
+        monitor.join().unwrap();
+    }
+
+    #[test]
+    fn monitor_owns_a_restored_recorder_but_not_its_replacement() {
+        let mut slot = Some(GifRecorder::default());
+        let session = slot.as_ref().unwrap().session();
+        let recorder = slot.take().unwrap();
+        assert!(session.owns(&recorder));
+        slot = Some(recorder);
+        assert!(session.owns(slot.as_ref().unwrap()));
+        slot = Some(GifRecorder::default());
+        assert!(!session.owns(slot.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn mp4_audio_keeps_its_existing_monitor_cadence() {
+        for format in [RecordingFormat::Gif, RecordingFormat::Mp4] {
+            for (record_audio, record_mic) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let recorder = GifRecorder::new(RecordingSettings {
+                    format,
+                    record_audio,
+                    record_mic,
+                    ..RecordingSettings::default()
+                });
+                assert_eq!(
+                    recorder.monitor().is_some(),
+                    format == RecordingFormat::Gif || (!record_audio && !record_mic)
+                );
+            }
+        }
     }
 
     #[test]

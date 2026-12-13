@@ -345,7 +345,7 @@ pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Resul
         // same task hotkey re-pressed -> user wants to stop
         // different task hotkey while recording -> reject and tell the user
         if active_id.as_deref() == Some(task.id.as_str()) {
-            stop_gif_recording();
+            stop_gif_recording(Some(&task.id));
         } else {
             let active_name = {
                 let cfg = state.config.lock().unwrap();
@@ -468,10 +468,19 @@ pub(crate) fn start_gif_recording(
 
     let mut recorder = GifRecorder::new(settings).with_region(region);
     recorder.start()?;
+    let monitor = recorder.monitor();
+    let session = recorder.session();
 
-    *state.gif_recorder.lock().unwrap() = Some(recorder);
-    *state.recording_state.lock().unwrap() = RecordingState::Recording;
-    *state.recording_task_id.lock().unwrap() = Some(task.id.clone());
+    // Serialize publication, stop and finalization with quit's take/restore.
+    {
+        let mut slot = state.gif_recorder.lock().unwrap();
+        if slot.is_some() || *state.recording_state.lock().unwrap() != RecordingState::Idle {
+            return Ok(());
+        }
+        *slot = Some(recorder);
+        *state.recording_task_id.lock().unwrap() = Some(task.id.clone());
+        *state.recording_state.lock().unwrap() = RecordingState::Recording;
+    }
 
     crate::recbar::begin(app, task, region);
     app.emit("capscr://recording-started", task.id.clone());
@@ -480,25 +489,37 @@ pub(crate) fn start_gif_recording(
     let app2 = app.clone();
     let task_owned = task.clone();
     std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_millis(300));
+        let recorder = loop {
+            if let Some(wake) = &monitor {
+                wake.wait();
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+            }
             let st = app_state();
 
-            let user_stopped = st.recording_task_id.lock().unwrap().is_none();
-            let recorder_done = {
-                let rec = st.gif_recorder.lock().unwrap();
-                match rec.as_ref() {
-                    Some(r) => !matches!(r.state(), RecordingState::Recording),
-                    None => true,
+            let mut slot = st.gif_recorder.lock().unwrap();
+            if let Some(rec) = slot.as_ref() {
+                if !session.owns(rec) {
+                    return;
                 }
-            };
-
-            if user_stopped || recorder_done {
-                break;
+                let user_stopped = st.recording_task_id.lock().unwrap().is_none();
+                if !user_stopped && rec.state() == RecordingState::Recording {
+                    continue;
+                }
             }
-        }
 
-        finalize_gif_recording(&task_owned, &app2);
+            // Claim this exact recorder before unlocking. Quit either saved
+            // it already (empty slot), restored it, or will see Processing
+            // and wait for our save. Never hold the slot over UI or I/O.
+            let mut status = st.recording_state.lock().unwrap();
+            if *status != RecordingState::Recording {
+                return;
+            }
+            *status = RecordingState::Processing;
+            break slot.take();
+        };
+
+        finalize_gif_recording(&task_owned, &app2, recorder);
     });
 
     Ok(())
@@ -521,33 +542,42 @@ pub async fn video_encoder_support() -> Result<VideoEncoderSupport, String> {
 }
 
 pub fn stop_recording() {
-    let recording = *app_state().recording_state.lock().unwrap();
-    if matches!(recording, RecordingState::Recording) {
-        stop_gif_recording();
-    }
+    stop_gif_recording(None);
 }
 
-fn stop_gif_recording() {
+fn stop_gif_recording(task_id: Option<&str>) {
     let state = app_state();
-    // stop the capture thread first, then clear task_id so the monitor thread
-    // doesn't call finalize before the stop signal has been sent to the encoder
-    {
-        let mut guard = state.gif_recorder.lock().unwrap();
-        if let Some(rec) = guard.as_mut() {
-            rec.stop();
+    let monitor = {
+        let mut slot = state.gif_recorder.lock().unwrap();
+        let Some(rec) = slot.as_mut() else {
+            return;
+        };
+        let mut active = state.recording_task_id.lock().unwrap();
+        if task_id.is_some_and(|id| active.as_deref() != Some(id)) {
+            return;
         }
+        // Stop first and clear the ID under the same slot guard. A late
+        // stop must not clear a replacement's ID after this recorder moves.
+        rec.stop();
+        *active = None;
+        rec.monitor()
+    };
+    // Do not wait for a stalled grab to finish before starting the existing
+    // five-second drain timeout. Publish the stop before waking the monitor.
+    if let Some(wake) = monitor {
+        wake.notify();
     }
-    *state.recording_task_id.lock().unwrap() = None;
 }
 
-pub(crate) fn finalize_gif_recording(task: &CaptureTask, app: &AppHandle) {
+fn finalize_gif_recording(
+    task: &CaptureTask,
+    app: &AppHandle,
+    mut recorder: Option<GifRecorder>,
+) {
     crate::recbar::finish(app);
 
     let state = app_state();
-    *state.recording_state.lock().unwrap() = RecordingState::Processing;
-
     let cfg = state.config.lock().unwrap().clone();
-    let mut recorder = state.gif_recorder.lock().unwrap().take();
 
     if let Some(ref mut rec) = recorder {
         rec.stop();
@@ -631,8 +661,15 @@ pub(crate) fn finalize_gif_recording(task: &CaptureTask, app: &AppHandle) {
         }
     }
 
-    *state.recording_state.lock().unwrap() = RecordingState::Idle;
-    *state.recording_task_id.lock().unwrap() = None;
+    // Retire the task before allowing another start to publish its ID.
+    {
+        let slot = state.gif_recorder.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        *state.recording_task_id.lock().unwrap() = None;
+        *state.recording_state.lock().unwrap() = RecordingState::Idle;
+    }
     app.emit("capscr://recording-stopped", task.id.clone());
     set_tray_tooltip(app, "capscr");
 }
