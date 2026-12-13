@@ -20,7 +20,7 @@ mod epoch;
 
 use self::epoch::EpochClock;
 use super::manifest::{PayloadFormat, PluginManifest, RuntimeSpec};
-use super::MAX_CONFIG_BYTES;
+use super::{CaptureType, MAX_CONFIG_BYTES};
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -642,7 +642,7 @@ impl WasmPlugin {
     }
 
     /// true if this plugin subscribes to on_capture and may read pixels —
-    /// dispatch only builds + delivers the (large) image blob for these plugins
+    /// dispatch only delivers the image to these plugins
     pub fn wants_capture(&self) -> bool {
         self.capture_hook.is_some() && self.image_read
     }
@@ -651,7 +651,11 @@ impl WasmPlugin {
     /// and decode the i64 response. cancel/replace are honoured only with the
     /// image:modify capability; anything malformed degrades to Continue so a
     /// buggy or hostile plugin can never corrupt or silently drop a capture
-    pub fn call_capture_hook(&self, blob: &[u8]) -> Result<CaptureOutcome> {
+    pub fn call_capture_hook(
+        &self,
+        image: &RgbaImage,
+        mode: CaptureType,
+    ) -> Result<CaptureOutcome> {
         let hook = match self.capture_hook.as_ref() {
             Some(h) => h,
             None => return Ok(CaptureOutcome::Continue),
@@ -663,9 +667,9 @@ impl WasmPlugin {
             .alloc
             .as_ref()
             .ok_or_else(|| anyhow!("plugin '{}' has no capscr_alloc export", self.id))?;
-        if blob.len() > i32::MAX as usize {
-            return Err(anyhow!("capture blob too large for the guest"));
-        }
+        let rgba = image.as_raw();
+        let len = i32::try_from(12 + rgba.len())
+            .map_err(|_| anyhow!("capture blob too large for the guest"))?;
 
         let mut store = self
             .store
@@ -678,16 +682,26 @@ impl WasmPlugin {
         store.set_epoch_deadline(deadline);
         store.data_mut().fetch_deadline = Some(std::time::Instant::now() + FETCH_HOOK_BUDGET);
 
-        let len = blob.len() as i32;
         let ptr = alloc
             .call(&mut *store, len)
             .map_err(|e| anyhow!("capscr_alloc({len}): {e}"))?;
         if ptr <= 0 {
             return Err(anyhow!("capscr_alloc returned {ptr} (out of memory?)"));
         }
-        self.memory
-            .write(&mut *store, ptr as usize, blob)
-            .map_err(|e| anyhow!("memory write: {e}"))?;
+        // Check the whole range before writing, just like Memory::write. Pack
+        // directly into the guest to avoid a second full-frame buffer per hook.
+        {
+            let blob = self
+                .memory
+                .data_mut(&mut *store)
+                .get_mut(ptr as usize..)
+                .and_then(|tail| tail.get_mut(..len as usize))
+                .ok_or_else(|| anyhow!("memory write: out of bounds memory access"))?;
+            blob[..4].copy_from_slice(&image.width().to_le_bytes());
+            blob[4..8].copy_from_slice(&image.height().to_le_bytes());
+            blob[8..12].copy_from_slice(&(mode as u32).to_le_bytes());
+            blob[12..].copy_from_slice(rgba);
+        }
 
         let ret = hook
             .call(&mut *store, (ptr, len))
@@ -1526,14 +1540,9 @@ mod tests {
         assert_eq!(&blob[22..], b"GIF89a");
     }
 
-    // a 2x2 region capture blob: [w=2][h=2][mode=2][16 rgba bytes]
-    fn sample_blob() -> Vec<u8> {
-        let mut b = Vec::new();
-        b.extend_from_slice(&2u32.to_le_bytes());
-        b.extend_from_slice(&2u32.to_le_bytes());
-        b.extend_from_slice(&2u32.to_le_bytes());
-        b.extend_from_slice(&[0u8; 16]);
-        b
+    fn call_sample_capture(p: &WasmPlugin) -> CaptureOutcome {
+        p.call_capture_hook(&RgbaImage::new(2, 2), CaptureType::Region)
+            .unwrap()
     }
 
     const CONTINUE_WAT: &str = r#"
@@ -1561,36 +1570,53 @@ mod tests {
     "#;
 
     #[test]
+    fn capture_writes_header_and_rgba_into_guest() {
+        let (_d, p) = load_capture_plugin(CONTINUE_WAT, caps_map(&[("image", &["read"])]));
+        let image = RgbaImage::from_raw(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 255]).unwrap();
+        p.call_capture_hook(&image, CaptureType::Region).unwrap();
+        let store = p.store.lock().unwrap();
+        let memory = p.memory.data(&*store);
+        assert_eq!(
+            &memory[1024..1044],
+            &[2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 255]
+        );
+    }
+
+    #[test]
+    fn capture_checks_room_for_pixels_before_writing_header() {
+        let (_d, p) = load_capture_plugin(CONTINUE_WAT, caps_map(&[("image", &["read"])]));
+        // A 128x128 frame fills the guest's one page even without the header.
+        let image = RgbaImage::new(128, 128);
+        let Err(error) = p.call_capture_hook(&image, CaptureType::Window) else {
+            panic!("expected the frame not to fit");
+        };
+        assert_eq!(error.to_string(), "memory write: out of bounds memory access");
+        let store = p.store.lock().unwrap();
+        assert_eq!(&p.memory.data(&*store)[1024..1036], &[0; 12]);
+    }
+
+    #[test]
     fn capture_continue_is_continue() {
         let (_d, p) = load_capture_plugin(CONTINUE_WAT, caps_map(&[("image", &["read"])]));
-        assert!(matches!(
-            p.call_capture_hook(&sample_blob()).unwrap(),
-            CaptureOutcome::Continue
-        ));
+        assert!(matches!(call_sample_capture(&p), CaptureOutcome::Continue));
     }
 
     #[test]
     fn capture_cancel_honoured_with_modify_cap() {
         let (_d, p) = load_capture_plugin(CANCEL_WAT, caps_map(&[("image", &["read", "modify"])]));
-        assert!(matches!(
-            p.call_capture_hook(&sample_blob()).unwrap(),
-            CaptureOutcome::Cancel
-        ));
+        assert!(matches!(call_sample_capture(&p), CaptureOutcome::Cancel));
     }
 
     #[test]
     fn capture_cancel_ignored_without_modify_cap() {
         let (_d, p) = load_capture_plugin(CANCEL_WAT, caps_map(&[("image", &["read"])]));
-        assert!(matches!(
-            p.call_capture_hook(&sample_blob()).unwrap(),
-            CaptureOutcome::Continue
-        ));
+        assert!(matches!(call_sample_capture(&p), CaptureOutcome::Continue));
     }
 
     #[test]
     fn capture_modify_returns_replacement_image() {
         let (_d, p) = load_capture_plugin(MODIFY_WAT, caps_map(&[("image", &["read", "modify"])]));
-        let out = p.call_capture_hook(&sample_blob()).unwrap();
+        let out = call_sample_capture(&p);
         let CaptureOutcome::Modified(img) = out else {
             panic!("expected Modified");
         };
@@ -1602,10 +1628,7 @@ mod tests {
     #[test]
     fn capture_modify_ignored_without_modify_cap() {
         let (_d, p) = load_capture_plugin(MODIFY_WAT, caps_map(&[("image", &["read"])]));
-        assert!(matches!(
-            p.call_capture_hook(&sample_blob()).unwrap(),
-            CaptureOutcome::Continue
-        ));
+        assert!(matches!(call_sample_capture(&p), CaptureOutcome::Continue));
     }
 
     #[test]
@@ -1613,10 +1636,7 @@ mod tests {
         // no image:read → wants_capture() false and call_capture_hook short-circuits
         let (_d, p) = load_capture_plugin(MODIFY_WAT, HashMap::new());
         assert!(!p.wants_capture());
-        assert!(matches!(
-            p.call_capture_hook(&sample_blob()).unwrap(),
-            CaptureOutcome::Continue
-        ));
+        assert!(matches!(call_sample_capture(&p), CaptureOutcome::Continue));
     }
 
     // ---- config_get tests ----

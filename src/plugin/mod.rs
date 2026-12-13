@@ -249,8 +249,7 @@ impl PluginManager {
             if !plugin.wants_capture() {
                 continue;
             }
-            let blob = build_capture_blob(&current, mode);
-            match plugin.call_capture_hook(&blob) {
+            match plugin.call_capture_hook(&current, mode) {
                 Ok(wasm::CaptureOutcome::Continue) => {}
                 Ok(wasm::CaptureOutcome::Cancel) => return PluginResponse::Cancel,
                 Ok(wasm::CaptureOutcome::Modified(img)) => {
@@ -316,19 +315,6 @@ impl PluginManager {
             "upload plugin '{id}' needs a build with the plugin runtime"
         ))
     }
-}
-
-/// pack a capture for the on_capture hook: `[w:u32 LE][h:u32 LE][mode:u32 LE][rgba…]`.
-/// mode mirrors CaptureType's discriminants (FullScreen=0, Window=1, Region=2, Gif=3)
-#[cfg(feature = "plugin-runtime")]
-fn build_capture_blob(image: &RgbaImage, mode: CaptureType) -> Vec<u8> {
-    let raw = image.as_raw();
-    let mut blob = Vec::with_capacity(12 + raw.len());
-    blob.extend_from_slice(&image.width().to_le_bytes());
-    blob.extend_from_slice(&image.height().to_le_bytes());
-    blob.extend_from_slice(&(mode as u32).to_le_bytes());
-    blob.extend_from_slice(raw);
-    blob
 }
 
 impl Default for PluginManager {
