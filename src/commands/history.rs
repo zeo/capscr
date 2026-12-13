@@ -24,21 +24,40 @@ fn scan_captures(
     // Directory order breaks ties exactly as the old stable timestamp sort did.
     let rank = |row: &Candidate| (Reverse(row.modified_unix), row.sequence);
     let mut candidates = Vec::new();
-    let mut filenames = HashSet::new();
+    let mut filenames = HashSet::<Box<str>>::new();
     let mut sequence = 0;
-    for (source, root) in std::iter::once(output).chain(cache).enumerate() {
+    let mut index_names = None;
+    let roots = || std::iter::once(output).chain(cache).enumerate();
+    let mut remaining = roots();
+    'dirs: while let Some((source, root)) = remaining.next() {
         let Ok(read) = std::fs::read_dir(root) else { continue };
         for entry in read.flatten() {
-            let name = entry.file_name();
-            // The output directory shadows cache names, even for excluded
-            // files. Keep sidecar names from both folders until the end.
-            let first = name.to_str().is_some_and(|s| filenames.insert(s.to_owned()));
-            if source != 0 && !first {
-                continue;
+            // No shadow table is needed until a cache directory exists.
+            let indexed = *index_names.get_or_insert_with(|| {
+                source != 0 || cache.is_some_and(Path::is_dir)
+            });
+            if source != 0 && !indexed {
+                // A cache entry appeared during the output scan. Retry
+                // once, now retaining excluded output names for shadowing.
+                index_names = Some(true);
+                candidates.clear();
+                filenames.clear();
+                sequence = 0;
+                remaining = roots();
+                continue 'dirs;
             }
-            if !entry.file_type().is_ok_and(|ft| ft.is_file())
-                || name.to_str().is_some_and(|s| s.ends_with(".hdr.png"))
-            {
+            let name = entry.file_name();
+            let text = name.to_str();
+            let sidecar = text.is_some_and(|s| s.ends_with(".hdr.png"));
+            // Even excluded output files shadow cache entries. Keep HDR
+            // sidecar names from both folders until the final selection.
+            if indexed || sidecar {
+                let first = text.is_some_and(|s| filenames.insert(s.into()));
+                if source != 0 && !first {
+                    continue;
+                }
+            }
+            if sidecar || !entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 continue;
             }
             let Some(ext) = Path::new(&name).extension().and_then(|e| e.to_str()) else {
@@ -77,14 +96,21 @@ fn scan_captures(
 
     candidates.sort_unstable_by_key(rank);
     candidates.truncate(limit);
+    let mut sidecar_name = String::new();
     candidates
         .into_iter()
         .map(|row| {
             let path = row.root.join(&row.name);
-            let has_hdr = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|stem| filenames.contains(&format!("{stem}.hdr.png")));
+            let has_hdr = !filenames.is_empty()
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| {
+                        sidecar_name.clear();
+                        sidecar_name.push_str(stem);
+                        sidecar_name.push_str(".hdr.png");
+                        filenames.contains(sidecar_name.as_str())
+                    });
             let path = path.to_string_lossy();
             HistoryEntry {
                 path: path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
@@ -365,6 +391,38 @@ mod history_scan_tests {
         assert!(rows.iter().all(|r| r.has_hdr));
         fs::remove_file(sidecar).unwrap();
         assert_eq!(scan().iter().filter(|r| r.has_hdr).count(), 1);
+    }
+
+    #[test]
+    fn missing_empty_and_newly_populated_cache_preserve_hdr_and_shadowing() {
+        let out = tempfile::tempdir().unwrap();
+        let cache = out.path().join("history");
+        fs::write(out.path().join("still.JPG"), b"out").unwrap();
+        fs::write(out.path().join("still.hdr.png"), b"sidecar").unwrap();
+        fs::create_dir(out.path().join("folder.png")).unwrap();
+
+        let check_still = || {
+            let rows = scan_captures(out.path(), Some(&cache), 1000);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].filename, "still.JPG");
+            assert!(rows[0].has_hdr);
+            assert_eq!(rows[0].size_bytes, 3);
+            assert_eq!(
+                latest_capture_in(out.path(), Some(&cache)).unwrap().path,
+                rows[0].path
+            );
+        };
+        check_still();
+        fs::create_dir(&cache).unwrap();
+        check_still();
+        fs::write(cache.join("still.JPG"), b"shadowed").unwrap();
+        fs::write(cache.join("folder.png"), b"also shadowed").unwrap();
+        check_still();
+
+        fs::write(cache.join("other.GIF"), b"cache").unwrap();
+        let rows = scan_captures(out.path(), Some(&cache), 1000);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.is_gif && !row.has_hdr));
     }
 
     #[test]
