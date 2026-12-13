@@ -144,19 +144,19 @@ fn encode_hdr10_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
 fn encode_hdr10_as_hlg_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
     let words = packed_hdr10_words(bitmap)?;
 
-    // build a 65536-entry LUT mapping PQ-encoded u16 -> HLG-encoded u16.
-    // the alpha channel passes through unchanged.
-    let mut pq_to_hlg = vec![0u16; 65536];
-    for i in 0..65536u32 {
-        let pq_norm = i as f32 / 65535.0;
+    // HDR10 has exactly 1024 channel codes. Widen each code with the same
+    // bit replication as the PQ writer before applying the transfer function.
+    let pq_to_hlg: [u16; 1024] = std::array::from_fn(|level| {
+        let expanded = unpack_rgb10a2(level as u32)[0];
+        let pq_norm = f32::from(expanded) / 65535.0;
         let nits = pq_eotf_to_nits(pq_norm);
         // normalise to HLG nominal peak. BT.2100 uses 1000 nits as the
         // reference white for HLG; values above are theoretically allowed
         // but capped here at 1.0 since HLG OETF is only defined on [0, 1]
         let linear = (nits / 1000.0).clamp(0.0, 1.0);
         let hlg_norm = hlg_oetf(linear);
-        pq_to_hlg[i as usize] = (hlg_norm * 65535.0).round().clamp(0.0, 65535.0) as u16;
-    }
+        (hlg_norm * 65535.0).round().clamp(0.0, 65535.0) as u16
+    });
 
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
@@ -172,8 +172,9 @@ fn encode_hdr10_as_hlg_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
 
     let mut out = Vec::with_capacity(bitmap.pixel_count() as usize * 8);
     for word in words {
-        let [r, g, b, a] = unpack_rgb10a2(word);
-        for channel in [pq_to_hlg[r as usize], pq_to_hlg[g as usize], pq_to_hlg[b as usize], a] {
+        let [r, g, b] = [0, 10, 20].map(|shift| pq_to_hlg[((word >> shift) & 0x3ff) as usize]);
+        let a = unpack_rgb10a2(word)[3];
+        for channel in [r, g, b, a] {
             out.extend_from_slice(&channel.to_be_bytes());
         }
     }
@@ -321,16 +322,28 @@ mod tests {
     #[test]
     fn hlg_output_writes_cicp_9_18() {
         let tmp = std::env::temp_dir().join("capscr-hlg-test.png");
+        let word = |v: u32| v | ((1023 - v) << 10) | ((v ^ 0x155) << 20) | ((v & 3) << 30);
         let bitmap = HdrBitmap {
-            width: 2,
-            height: 2,
+            width: 1024,
+            height: 1,
             format: HdrFormat::Hdr10,
-            data: vec![0u8; 16],
+            data: (0..1024).flat_map(|v| word(v).to_le_bytes()).collect(),
         };
         encode_hdr_png(&tmp, &bitmap, HdrTransfer::Hlg).unwrap();
         let info = read_cicp(&tmp).expect("cICP chunk should be present");
         assert_eq!(info.0, [9, 18, 0, 1]);
         assert!(info.is_hdr());
+
+        let decoded = image::open(&tmp).unwrap().into_rgba16();
+        let hlg = |pq: u16| {
+            let nits = pq_eotf_to_nits(f32::from(pq) / 65535.0);
+            let linear = (nits / 1000.0).clamp(0.0, 1.0);
+            (hlg_oetf(linear) * 65535.0).round() as u16
+        };
+        for level in 0..1024 {
+            let [r, g, b, a] = unpack_rgb10a2(word(level));
+            assert_eq!(decoded.get_pixel(level, 0).0, [hlg(r), hlg(g), hlg(b), a]);
+        }
         let _ = std::fs::remove_file(tmp);
     }
 
