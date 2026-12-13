@@ -2747,6 +2747,9 @@ kbd {
   border-radius: 50%;
   background: radial-gradient(circle at 50% 30%, #ff8a80, #d42d20 60%, #8c140b);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(255, 70, 50, 0.55);
+}
+/* The prewarmed bar also mounts the dot while idle in the tray. */
+.recbar[data-mode="recording"] .recbar-dot {
   animation: recbar-pulse 1.2s ease-in-out infinite;
 }
 .recbar[data-mode="paused"] .recbar-dot {
