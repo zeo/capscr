@@ -28,6 +28,7 @@ import {
 } from "lucide-solid";
 import { api, type HistoryEntry } from "../api";
 import type { CaptureHistory } from "../captureHistory";
+import { createHistoryHints } from "./historyHints";
 import { hdrSupported } from "../hdrSupport";
 import { TrimModal } from "../components/TrimModal";
 import {
@@ -314,25 +315,7 @@ function formatDate(unix: number): string {
 }
 
 export function History({ entries, loading, failed, refetch }: CaptureHistory) {
-  const [outputDir, setOutputDir] = createSignal<string>("");
-  const [screenshotHotkey, setScreenshotHotkey] = createSignal<string>("your screenshot key");
-  const [recordGifHotkey, setRecordGifHotkey] = createSignal<string>("Ctrl+Shift+G");
-
-  onMount(() => {
-    api.getConfig().then((c) => {
-      setOutputDir(c.output.directory);
-      // read the live bindings from the tasks, not the legacy hotkeys.* fields
-      // that nothing registers, so the hint shows the key that actually fires
-      const shot =
-        c.capture_tasks?.find((t) => t.id === "screenshot-save-clipboard") ??
-        c.capture_tasks?.find((t) => t.capture_mode === "region" && t.hotkey);
-      const gif =
-        c.capture_tasks?.find((t) => t.id === "gif-save") ??
-        c.capture_tasks?.find((t) => t.capture_mode === "region-gif" && t.hotkey);
-      if (shot?.hotkey) setScreenshotHotkey(shot.hotkey);
-      if (gif?.hotkey) setRecordGifHotkey(gif.hotkey);
-    }).catch(() => {});
-  });
+  const hints = createHistoryHints(() => !loading() && !failed() && entries()?.length === 0);
   // track which path is in the "confirm delete" state. Second click on the
   // trash icon within 4s commits; otherwise the prompt resets.
   const [confirmDelete, setConfirmDelete] = createSignal<string | null>(null);
@@ -554,15 +537,15 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
               <span class="stick" />
               no captures yet
               <p>
-                press <kbd>{screenshotHotkey()}</kbd> to drag a region capture to clipboard,
-                or <kbd>{recordGifHotkey()}</kbd> to record a GIF.
+                press <kbd>{hints().screenshotHotkey}</kbd> to drag a region capture to clipboard,
+                or <kbd>{hints().recordGifHotkey}</kbd> to record a GIF.
               </p>
               <p class="muted" style="margin-top: 8px; font-size: 11px;">
                 rebind these in <strong>tasks</strong> · destinations live in <strong>destinations</strong>.
               </p>
-              <Show when={outputDir()}>
+              <Show when={hints().outputDir}>
                 <p class="muted" style="margin-top: 12px; font-size: 10px;">
-                  reading from <code>{outputDir()}</code>
+                  reading from <code>{hints().outputDir}</code>
                 </p>
               </Show>
             </div>
