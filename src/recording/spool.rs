@@ -22,14 +22,15 @@ pub struct FrameMeta {
 }
 
 // disk-backed frame store: recording RAM stays flat no matter how long the
-// capture runs. frames are raw rgba so the capture thread pays one sequential
-// write per frame and no encode cost; the file lives in the temp dir and is
-// removed on drop
+// capture runs. Each changed frame costs one raw RGBA write. Identical
+// timing frames share an offset but count fully toward the recording budget.
+// The file lives in the temp dir and is removed on drop.
 pub struct FrameSpool {
     file: File,
     path: PathBuf,
     metas: Vec<FrameMeta>,
     bytes_written: u64,
+    logical_bytes: u64,
     last_space_probe_at: u64,
     byte_budget: u64,
 }
@@ -52,32 +53,58 @@ impl FrameSpool {
             path,
             metas: Vec::new(),
             bytes_written: 0,
+            logical_bytes: 0,
             last_space_probe_at: 0,
             byte_budget,
         })
+    }
+
+    fn has_room(&mut self, len: u64) -> bool {
+        if self.logical_bytes.saturating_add(len) > self.byte_budget {
+            return false;
+        }
+        if self
+            .logical_bytes
+            .saturating_sub(self.last_space_probe_at)
+            .saturating_add(len)
+            >= REPROBE_INTERVAL_BYTES
+        {
+            // Charge and probe at the same logical frame boundaries.
+            // Only restore bytes actually consumed when estimating free space.
+            let live = spool_budget(
+                free_disk_space(&self.path).map(|free| free.saturating_add(self.bytes_written)),
+            );
+            self.byte_budget = self.byte_budget.min(live);
+            self.last_space_probe_at = self.logical_bytes;
+            if self.logical_bytes.saturating_add(len) > self.byte_budget {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The recorder has already compared the full pixels and dimensions.
+    /// Keep a distinct timestamp, but reference the last stored payload.
+    pub(super) fn repeat_last(&mut self, at: Duration) -> Result<bool> {
+        let last = *self
+            .metas
+            .last()
+            .ok_or_else(|| anyhow!("cannot repeat a frame before the first write"))?;
+        let len = self.bytes_written - last.offset;
+        if !self.has_room(len) {
+            return Ok(false);
+        }
+        self.metas.push(FrameMeta { at, ..last });
+        self.logical_bytes += len;
+        Ok(true)
     }
 
     /// appends a frame. Ok(false) means the disk budget is exhausted and the
     /// frame was not written — the recording should stop gracefully
     pub fn push(&mut self, image: &RgbaImage, at: Duration) -> Result<bool> {
         let len = image.as_raw().len() as u64;
-        if self.bytes_written.saturating_add(len) > self.byte_budget {
+        if !self.has_room(len) {
             return Ok(false);
-        }
-        if self
-            .bytes_written
-            .saturating_sub(self.last_space_probe_at)
-            .saturating_add(len)
-            >= REPROBE_INTERVAL_BYTES
-        {
-            let live = spool_budget(
-                free_disk_space(&self.path).map(|free| free.saturating_add(self.bytes_written)),
-            );
-            self.byte_budget = self.byte_budget.min(live);
-            self.last_space_probe_at = self.bytes_written;
-            if self.bytes_written.saturating_add(len) > self.byte_budget {
-                return Ok(false);
-            }
         }
         self.file.write_all(image.as_raw())?;
         self.metas.push(FrameMeta {
@@ -87,6 +114,7 @@ impl FrameSpool {
             offset: self.bytes_written,
         });
         self.bytes_written += len;
+        self.logical_bytes += len;
         Ok(true)
     }
 
@@ -267,6 +295,32 @@ mod tests {
             .unwrap();
         assert_eq!(spool.read_frame(0).unwrap().get_pixel(0, 0)[0], 10);
         assert_eq!(spool.read_frame(1).unwrap().get_pixel(0, 0)[0], 20);
+    }
+
+    #[test]
+    fn repeated_payloads_keep_timestamps_seek_position_and_logical_budget() {
+        let mut spool = FrameSpool::create().unwrap();
+        let first = solid_frame(8, 6, 21);
+        let second = solid_frame(6, 8, 42);
+        let bytes = first.as_raw().len() as u64;
+        spool.byte_budget = 4 * bytes;
+        assert!(spool.repeat_last(Duration::ZERO).is_err());
+        assert!(spool.push(&first, Duration::ZERO).unwrap());
+        assert!(spool.repeat_last(Duration::from_secs(2)).unwrap());
+        let mut edited = spool.read_frame(0).unwrap();
+        edited.as_mut().fill(0);
+        assert!(spool.repeat_last(Duration::from_secs(4)).unwrap());
+        assert_eq!(spool.read_frame_reusing(1, Some(edited)).unwrap(), first);
+        assert!(spool.push(&second, Duration::from_secs(6)).unwrap());
+        assert!(!spool.repeat_last(Duration::from_secs(8)).unwrap());
+        assert!(!spool.push(&second, Duration::from_secs(8)).unwrap());
+        assert_eq!(spool.file.metadata().unwrap().len(), 2 * bytes);
+        assert_eq!(spool.len(), 4);
+        for i in (0..4).rev() {
+            assert_eq!(spool.metas()[i].at, Duration::from_secs(i as u64 * 2));
+            let expected = if i == 3 { &second } else { &first };
+            assert_eq!(&spool.read_frame(i).unwrap(), expected);
+        }
     }
 
     #[test]

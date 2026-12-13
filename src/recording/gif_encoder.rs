@@ -1127,7 +1127,8 @@ impl GifRecorder {
                             );
                         }
 
-                        if frames_match(last_frame.as_deref(), &image) {
+                        let unchanged = frames_match(last_frame.as_deref(), &image);
+                        if unchanged {
                             consecutive_dupes += 1;
                             if consecutive_dupes < 30 {
                                 let elapsed = frame_start.elapsed();
@@ -1148,7 +1149,13 @@ impl GifRecorder {
                         let mut sink_guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                         match sink_guard.as_mut() {
                             Some(FrameSink::Gif { spool, .. }) => {
-                                match spool.push(image.as_ref(), at) {
+                                // Every 30th duplicate still carries timing.
+                                let result = if unchanged {
+                                    spool.repeat_last(at)
+                                } else {
+                                    spool.push(image.as_ref(), at)
+                                };
+                                match result {
                                     Ok(true) => frames_kept += 1,
                                     Ok(false) => break StopReason::DiskFull,
                                     Err(e) => {
