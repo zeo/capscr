@@ -35,6 +35,50 @@ pub struct UploadEntry {
     pub remote: RemoteRef,
 }
 
+// Keep the regular map and JSON representation. Start each path with room
+// for one upload rather than reserving four full entries for every singleton.
+struct RecordMap(HashMap<String, Vec<UploadEntry>>);
+
+impl<'de> Deserialize<'de> for RecordMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct List(Vec<UploadEntry>);
+
+        impl<'de> Deserialize<'de> for List {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let mut entries = Vec::with_capacity(1);
+                Vec::deserialize_in_place(d, &mut entries)?;
+                if entries.is_empty() {
+                    entries.shrink_to_fit();
+                }
+                Ok(Self(entries))
+            }
+        }
+
+        struct Records;
+
+        impl<'de> serde::de::Visitor<'de> for Records {
+            type Value = RecordMap;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<RecordMap, A::Error> {
+                let mut uploads = HashMap::new();
+                while let Some((path, List(entries))) = map.next_entry()? {
+                    uploads.insert(path, entries);
+                }
+                Ok(RecordMap(uploads))
+            }
+        }
+
+        deserializer.deserialize_map(Records)
+    }
+}
+
 /// uploads per capture path, persisted as json in the app data dir
 #[derive(Debug)]
 pub struct UploadRecords {
@@ -51,16 +95,18 @@ pub fn record_key(path: &Path) -> String {
 impl UploadRecords {
     pub fn load(file: PathBuf) -> Self {
         let by_capture = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(
-                    "upload records at {} are unreadable: {error}",
-                    file.display()
-                );
-                if let Err(error) = std::fs::rename(&file, file.with_extension("json.bad")) {
-                    tracing::warn!("could not move the bad upload records aside: {error}");
-                }
-                HashMap::new()
-            }),
+            Ok(bytes) => serde_json::from_slice::<RecordMap>(&bytes)
+                .map(|map| map.0)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        "upload records at {} are unreadable: {error}",
+                        file.display()
+                    );
+                    if let Err(error) = std::fs::rename(&file, file.with_extension("json.bad")) {
+                        tracing::warn!("could not move the bad upload records aside: {error}");
+                    }
+                    HashMap::new()
+                }),
             Err(_) => HashMap::new(),
         };
         Self { file, by_capture }
@@ -71,7 +117,10 @@ impl UploadRecords {
     }
 
     pub fn add(&mut self, capture: String, entry: UploadEntry) -> Result<()> {
-        let entries = self.by_capture.entry(capture).or_default();
+        let entries = self
+            .by_capture
+            .entry(capture)
+            .or_insert_with(|| Vec::with_capacity(1));
         entries.retain(|e| e.url != entry.url);
         entries.push(entry);
         while self.by_capture.len() > MAX_RECORDED_CAPTURES {
@@ -98,11 +147,20 @@ impl UploadRecords {
         self.save()
     }
 
+    fn encoded_records(&self) -> Result<Vec<u8>> {
+        // Reserve roughly one URL, remote reference and path per capture.
+        // Bound this estimate even when loading a manually edited file.
+        let paths = self.by_capture.len().min(MAX_RECORDED_CAPTURES);
+        let mut bytes = Vec::with_capacity(paths * 256);
+        serde_json::to_writer(&mut bytes, &self.by_capture)?;
+        Ok(bytes)
+    }
+
     fn save(&self) -> Result<()> {
         if let Some(parent) = self.file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_vec(&self.by_capture)?;
+        let body = self.encoded_records()?;
         let tmp = self
             .file
             .with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().as_simple()));
@@ -150,6 +208,39 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].uploaded_unix, 2);
         assert!(back.entries("C:/b.png").is_empty());
+    }
+
+    #[test]
+    fn singleton_uploads_stay_compact_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("uploads.json");
+        let mut records = UploadRecords::load(file.clone());
+        records.add("a".into(), entry("u", 1)).unwrap();
+        assert_eq!(records.by_capture["a"].capacity(), 1);
+        let mut reopened = UploadRecords::load(file);
+        assert_eq!(reopened.by_capture["a"].capacity(), 1);
+        reopened.add("a".into(), entry("v", 2)).unwrap();
+        assert_eq!(reopened.entries("a"), &[entry("u", 1), entry("v", 2)]);
+    }
+
+    #[test]
+    fn upload_lists_keep_the_existing_json_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("uploads.json");
+        let records = HashMap::from([
+            ("empty", vec![]),
+            ("single", vec![entry("u", 1)]),
+            ("multiple", vec![entry("v", 2), entry("w", 3)]),
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&records).unwrap()).unwrap();
+        let loaded = UploadRecords::load(file);
+        for (path, expected) in records {
+            assert_eq!(loaded.entries(path), expected);
+        }
+        assert_eq!(
+            loaded.encoded_records().unwrap(),
+            serde_json::to_vec(&loaded.by_capture).unwrap()
+        );
     }
 
     #[test]
