@@ -304,7 +304,7 @@ pub mod windows_impl {
             Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
-                MonitorFromRect, ScreenToClient, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+                MonitorFromRect, ScreenToClient, HBRUSH, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -556,8 +556,18 @@ pub mod windows_impl {
             REGION_W.load(Ordering::SeqCst) + b * 2,
             REGION_H.load(Ordering::SeqCst) + b * 2,
         );
-        let fill = |left, top, right, bottom, color: COLORREF| {
-            let brush = CreateSolidBrush(color);
+        // Keep only this paint's current brush. Retry a failed creation on
+        // the next rectangle, just as when every grip had its own brush.
+        let mut brush = HBRUSH::default();
+        let mut previous = KEY;
+        let mut fill = |left, top, right, bottom, color: COLORREF| {
+            if brush.is_invalid() || color != previous {
+                if !brush.is_invalid() {
+                    let _ = DeleteObject(brush.into());
+                }
+                brush = CreateSolidBrush(color);
+                previous = color;
+            }
             let rect = RECT {
                 left,
                 top,
@@ -565,7 +575,6 @@ pub mod windows_impl {
                 bottom,
             };
             FillRect(hdc, &rect, brush);
-            let _ = DeleteObject(brush.into());
         };
         fill(0, 0, w, h, KEY);
         let color = match mode() {
@@ -592,6 +601,7 @@ pub mod windows_impl {
         fill(w / 2 - grip / 2, h - b, w / 2 + grip / 2, h, white);
         fill(0, h / 2 - grip / 2, b, h / 2 + grip / 2, white);
         fill(w - b, h / 2 - grip / 2, w, h / 2 + grip / 2, white);
+        let _ = DeleteObject(brush.into());
         let _ = EndPaint(hwnd, &ps);
     }
 
