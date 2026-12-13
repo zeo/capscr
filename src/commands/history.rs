@@ -306,9 +306,85 @@ async fn await_thumbnail(
     }
 }
 
+// Match image::imageops::thumbnail's rounded box averages on packed RGB8.
+// Keep both f32 endpoints per block: the right edge need not be exactly
+// the next left edge. Defer empty (interpolated) or huge boxes to image.
+fn thumbnail_rgb8(
+    frame: &image::RgbImage,
+    width: u32,
+    height: u32,
+) -> Option<image::RgbImage> {
+    let (w, h) = frame.dimensions();
+    if width == 0 || height == 0 || width > w || height > h {
+        return None;
+    }
+    let span = |i: u32, scale: f32, limit: u32| {
+        let start = i as f32 * scale;
+        let lo = (start.ceil() as u32).min(limit.saturating_sub(1));
+        let hi = ((start + scale).ceil() as u32).min(limit);
+        (lo < hi).then_some(lo as usize..hi as usize)
+    };
+    let x_scale = w as f32 / width as f32;
+    let y_scale = h as f32 / height as f32;
+    let mut columns = Vec::with_capacity(width as usize);
+    for x in 0..width {
+        columns.push(span(x, x_scale, w)?);
+    }
+    let pixels = frame.as_raw().as_chunks::<3>().0;
+    let mut small = image::RgbImage::new(width, height);
+    small.set_color_space(frame.color_space()).ok()?;
+    for (y, row) in small.rows_mut().enumerate() {
+        let rows = span(y as u32, y_scale, h)?;
+        for (out, col) in row.zip(&columns) {
+            let count = col.len().checked_mul(rows.len())?;
+            if count > (u32::MAX / 256) as usize {
+                return None;
+            }
+            let count = count as u32;
+            let mut sum = [count / 2; 3];
+            for src_y in rows.clone() {
+                let base = src_y * w as usize;
+                for &[r, g, b] in &pixels[base + col.start..base + col.end] {
+                    sum[0] += u32::from(r);
+                    sum[1] += u32::from(g);
+                    sum[2] += u32::from(b);
+                }
+            }
+            out.0 = sum.map(|v| (v / count) as u8);
+        }
+    }
+    Some(small)
+}
+
+fn thumbnail_pixels(frame: image::DynamicImage) -> image::RgbImage {
+    const THUMB_WIDTH: u32 = 480;
+    let scale = (THUMB_WIDTH as f32 / frame.width() as f32).min(1.0);
+    let width = ((frame.width() as f32 * scale) as u32).max(1);
+    let height = ((frame.height() as f32 * scale) as u32).max(1);
+    // A small crop already has the desired pixels. Keep the sampler for
+    // extreme heights where adjacent row indices are no longer exact in f32.
+    let same = (frame.width(), frame.height()) == (width, height)
+        && height <= 1 << f32::MANTISSA_DIGITS;
+    if let Some(rgb) = frame.as_rgb8() {
+        // JPEG discards alpha; don't expand the whole image just to add it.
+        if same {
+            return frame.into_rgb8();
+        }
+        if let Some(small) = thumbnail_rgb8(rgb, width, height) {
+            return small;
+        }
+    }
+    let frame = frame.into_rgba8();
+    let small = if same {
+        frame
+    } else {
+        image::imageops::thumbnail(&frame, width, height)
+    };
+    image::DynamicImage::ImageRgba8(small).to_rgb8()
+}
+
 fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
-    const THUMB_WIDTH: u32 = 480;
     let meta = std::fs::metadata(path)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -328,30 +404,21 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let frame: RgbaImage = if ext == "gif" {
+    let frame = if ext == "gif" {
         // first frame only; the grid shows a still, the viewer animates
         use image::AnimationDecoder;
         let file = std::io::BufReader::new(std::fs::File::open(path)?);
         let decoder = image::codecs::gif::GifDecoder::new(file)?;
-        decoder
+        let first = decoder
             .into_frames()
             .next()
             .ok_or_else(|| anyhow::anyhow!("gif has no frames"))??
-            .into_buffer()
+            .into_buffer();
+        image::DynamicImage::ImageRgba8(first)
     } else {
-        image::open(path)?.into_rgba8()
+        image::open(path)?
     };
-    let scale = (THUMB_WIDTH as f32 / frame.width() as f32).min(1.0);
-    let width = ((frame.width() as f32 * scale) as u32).max(1);
-    let height = ((frame.height() as f32 * scale) as u32).max(1);
-    // A small crop already has the desired pixels. Keep the sampler for
-    // extreme heights where adjacent row indices are no longer exact in f32.
-    let small = if frame.dimensions() == (width, height) && height <= 1 << f32::MANTISSA_DIGITS {
-        frame
-    } else {
-        image::imageops::thumbnail(&frame, width, height)
-    };
-    let rgb = image::DynamicImage::ImageRgba8(small).to_rgb8();
+    let rgb = thumbnail_pixels(frame);
     // atomic-ish: encode to a temp name then rename, so a torn write never
     // caches as a valid thumb
     let staging =
@@ -500,6 +567,32 @@ mod history_scan_tests {
 #[cfg(test)]
 mod thumbnail_request_tests {
     use super::*;
+
+    #[test]
+    fn rgb_thumbnail_matches_rgba_sampler_before_jpeg_encoding() {
+        // For 483 -> 480, column 159 ends at 162 but column 160 starts
+        // at 161. Reusing the previous endpoint would change the result.
+        for (width, height) in [(1, 7), (479, 1), (480, 37), (481, 37), (483, 37), (1365, 767)] {
+            let frame = image::RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([x as u8, (y * 7) as u8, (x ^ y) as u8])
+            });
+            let mut frame = image::DynamicImage::ImageRgb8(frame);
+            frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+            let expected = image::DynamicImage::ImageRgba8(frame.to_rgba8());
+            let actual = thumbnail_pixels(frame);
+            assert_eq!(actual.color_space(), expected.color_space());
+            assert_eq!(actual, thumbnail_pixels(expected));
+        }
+    }
+
+    #[test]
+    fn packed_sampler_defers_interpolation_and_empty_images() {
+        let small = image::RgbImage::new(1, 1);
+        assert!(thumbnail_rgb8(&small, 0, 1).is_none());
+        assert!(thumbnail_rgb8(&small, 2, 1).is_none());
+        assert!(thumbnail_rgb8(&small, 1, 2).is_none());
+        assert!(thumbnail_rgb8(&image::RgbImage::new(0, 0), 1, 1).is_none());
+    }
 
     #[test]
     fn small_crop_thumbnail_matches_rgba_sampler_at_cutoff() {
