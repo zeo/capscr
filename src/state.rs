@@ -6,7 +6,7 @@ use crossbeam_channel::Sender;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 const RECENT_UPLOADS_CAP: usize = 5;
 const THUMBNAIL_DECODE_LIMIT: usize = 2;
@@ -41,6 +41,43 @@ pub enum HotkeyStatus {
     Failed { reason: String },
 }
 
+// The loader holds this gate only while publishing readiness, never
+// during plugin compilation or the manager swap. Taking the same gate
+// around the wait predicate prevents losing a notification at startup.
+#[derive(Default)]
+struct PluginReadiness {
+    ready: AtomicBool,
+    gate: Mutex<()>,
+    loaded: Condvar,
+}
+
+impl PluginReadiness {
+    fn signal(&self) {
+        let _guard = self.gate.lock().unwrap();
+        self.ready.store(true, Ordering::SeqCst);
+        self.loaded.notify_all();
+    }
+
+    #[inline]
+    fn wait(&self, max: std::time::Duration) {
+        if !self.ready.load(Ordering::SeqCst) {
+            self.wait_for_loader(max);
+        }
+    }
+
+    #[cold]
+    fn wait_for_loader(&self, max: std::time::Duration) {
+        let start = std::time::Instant::now();
+        let guard = self.gate.lock().unwrap();
+        let remaining = max.saturating_sub(start.elapsed());
+        drop(
+            self.loaded
+                .wait_timeout_while(guard, remaining, |_| !self.ready.load(Ordering::SeqCst))
+                .unwrap(),
+        );
+    }
+}
+
 pub struct AppState {
     pub config: Mutex<Config>,
     // RwLock (not Mutex): dispatch takes &self and only reads, so concurrent
@@ -57,7 +94,7 @@ pub struct AppState {
     // swap. capture dispatch briefly waits on this so a capture fired right
     // after launch (e.g. a jump-list/hotkey shot) still runs on_capture hooks
     // instead of racing the load and silently skipping every plugin.
-    pub plugins_ready: AtomicBool,
+    plugins_ready: PluginReadiness,
     pub hotkey_tx: Mutex<Option<Sender<HotkeyCommand>>>,
     pub gif_recorder: Mutex<Option<GifRecorder>>,
     pub recording_state: Mutex<RecordingState>,
@@ -134,7 +171,7 @@ impl AppState {
             plugin_manager: RwLock::new(plugin_manager),
             plugin_load_errors: Mutex::new(Vec::new()),
             plugin_load: Mutex::new(()),
-            plugins_ready: AtomicBool::new(false),
+            plugins_ready: PluginReadiness::default(),
             hotkey_tx: Mutex::new(None),
             gif_recorder: Mutex::new(None),
             recording_state: Mutex::new(RecordingState::Idle),
@@ -196,7 +233,7 @@ impl AppState {
         }
         *self.plugin_load_errors.lock().unwrap() = errors;
         *self.plugin_manager.write().unwrap() = pm;
-        self.plugins_ready.store(true, Ordering::SeqCst);
+        self.plugins_ready.signal();
     }
 
     /// block up to `max` for the background plugin load to finish so a capture
@@ -206,16 +243,7 @@ impl AppState {
     /// instant capture fired during the load window, and it's bounded so a slow
     /// or stuck load can never hang the capture.
     pub fn await_plugins_ready(&self, max: std::time::Duration) {
-        if self.plugins_ready.load(Ordering::SeqCst) {
-            return;
-        }
-        let start = std::time::Instant::now();
-        while !self.plugins_ready.load(Ordering::SeqCst) {
-            if start.elapsed() >= max {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        self.plugins_ready.wait(max);
     }
 
     pub fn send_hotkey_reload(&self, mut tasks: Vec<CaptureTask>) {
@@ -253,5 +281,41 @@ impl AppState {
             *records = Some(UploadRecords::load(file));
         }
         records.as_mut().map(f)
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    #[test]
+    fn timing_out_does_not_mark_plugins_ready() {
+        let readiness = PluginReadiness::default();
+        readiness.wait(Duration::ZERO);
+        assert!(!readiness.ready.load(Ordering::SeqCst));
+        readiness.signal();
+        readiness.wait(Duration::ZERO);
+        assert!(readiness.ready.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn readiness_survives_racing_waits_and_reloads() {
+        let readiness = PluginReadiness::default();
+        let start = Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    readiness.wait(Duration::from_secs(3));
+                    assert!(readiness.ready.load(Ordering::SeqCst));
+                });
+            }
+            start.wait();
+            readiness.signal();
+        });
+        readiness.signal();
+        assert!(readiness.ready.load(Ordering::SeqCst));
     }
 }
