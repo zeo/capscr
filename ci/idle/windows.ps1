@@ -71,14 +71,18 @@ function Wait-Window([string]$Name, [string]$Expected) {
 
 function Measure-Phase([string]$PhaseName, [string]$Expected) {
     $check = {
-        if ((Get-State (Find-Window 'capscr')) -ne $Expected) { throw "Hub changed state in $PhaseName" }
+        $hwnd = Find-Window 'capscr'
+        if ((Get-State $hwnd) -ne $Expected) { throw "Hub changed state in $PhaseName" }
+        if (![CapscrProbe]::Send($app.Id, $hwnd, 0, 0)) { throw "Hub unresponsive in $PhaseName" }
         if ((Get-State (Find-Window 'capscr recording')) -ne $idleBar) { throw "Bar changed state in $PhaseName" }
     }
     Start-Sleep -Seconds 15
     $report = Measure-IdleMemory -RootId $app.Id -Phase $PhaseName -Verify $check
     foreach ($sample in $report.samples) {
-        if (!($sample.members | Where-Object { $_.name -eq 'msedgewebview2.exe' })) {
-            throw 'No WebView2 children: refusing a partial memory result'
+        # The pinned Ceri engine can run in-process. Count every descendant
+        # without requiring a particular browser or a nonempty child list.
+        if (!($sample.members | Where-Object { $_.id -eq $app.Id -and $_.name -eq 'capscr.exe' })) {
+            throw 'Missing Capscr in process tree'
         }
     }
     Write-Output ("phase={0} tree private working set={1} private bytes={2}" -f $PhaseName,
@@ -127,7 +131,6 @@ $info.FileName = (Resolve-Path './target/release/capscr.exe').Path
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
 $info.EnvironmentVariables['CAPSCR_HOME'] = $profileDir
-$info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $profileDir 'webview'
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $app = [Diagnostics.Process]::Start($info)
 try {
@@ -151,8 +154,11 @@ try {
     $hub = Wait-Window 'capscr' 'visible'
     Write-Output "Responsive after restore (ms): $($timer.ElapsedMilliseconds)"
     Measure-Phase 'restored' 'visible'
+    $timer.Restart()
     if (![CapscrProbe]::Send($app.Id, $hub, 0x10, 0)) { throw 'Close failed' }
     $null = Wait-Window 'capscr' 'hidden'
+    $closeMs = $timer.ElapsedMilliseconds
+    Write-Output "Close to tray (ms; 2000 ms fallback): $closeMs"
     Measure-Phase 'closed-to-tray' 'hidden'
     $timer.Restart()
     Invoke-Jump '--jump=hub'
@@ -161,6 +167,7 @@ try {
     Measure-Phase 'reopened' 'visible'
     Test-RecordingBar 'first'
     Test-RecordingBar 'repeat'
+    if ($closeMs -ge 2000) { throw 'Cannot confirm hub closed before the fallback' }
 } finally {
     if (!$app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
     $app.Dispose()
