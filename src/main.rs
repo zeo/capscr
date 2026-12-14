@@ -332,8 +332,6 @@ fn start(
     spawn_hotkey_thread(app.clone(), rx, initial_tasks);
     // load the hub ahead of the first tray click so it shows instantly
     commands::prewarm_hub_window(app);
-    #[cfg(windows)]
-    recbar::prewarm(app);
     // the hardware encoder trial runs off the startup path so the
     // first mp4 recording doesn't wait on it
     if records_mp4 {

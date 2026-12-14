@@ -261,11 +261,14 @@ mod bar {
     // read once the window is open, so the frame thread never waits on the loop
     static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 
-    // built hidden at startup so the bar is up the moment a frame arms
+    // reuse the hidden bar on subsequent recording selections
     pub fn prewarm(app: &AppHandle) {
         let Some(windows) = app.windows() else {
             return;
         };
+        if windows.state(LABEL).is_some() {
+            return;
+        }
         windows.open(ceri::WindowConfig {
             label: LABEL.to_string(),
             title: "capscr recording".to_string(),
@@ -293,6 +296,11 @@ mod bar {
             .and_then(|windows| windows.state(LABEL)?.handle);
         if let Some(ceri::NativeHandle::Win32 { hwnd }) = handle {
             BAR_HWND.store(hwnd, Ordering::SeqCst);
+            // a quick selection can arm or start recording before the window
+            // exists. use the current region, and never show a cancelled session
+            if let Some(session) = SESSION.lock().unwrap().as_ref() {
+                place_bar(session.region);
+            }
         }
     }
 

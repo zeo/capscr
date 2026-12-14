@@ -391,6 +391,9 @@ pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Resul
         return Ok(());
     }
     let _capture_gate = CaptureGate(&state.capture_in_progress);
+    // let the control bar load during region selection, not at every tray startup
+    #[cfg(windows)]
+    crate::recbar::prewarm(app);
     let selection = UnifiedSelector::select(None);
 
     let region = match selection {

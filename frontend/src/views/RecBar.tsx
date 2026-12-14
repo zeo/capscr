@@ -1,13 +1,7 @@
 import { batch, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { invoke, listen } from "../host";
+import { invoke } from "../host";
 import { IS_LINUX } from "../keys";
-
-type BarState = {
-  mode: "idle" | "armed" | "recording" | "paused";
-  active_ms: number;
-  width: number;
-  height: number;
-};
+import { watchBarState, type BarState } from "./recbarState";
 
 const PRESETS: [string, number, number][] = [
   ["640 × 480", 640, 480],
@@ -78,11 +72,10 @@ export function RecBar() {
     if (root) {
       root.style.background = "transparent";
     }
-    const unlisten = listen<BarState>("recbar://state", (e) => apply(e.payload));
-    invoke<BarState>("recbar_status").then(apply).catch(() => {});
+    const unlisten = watchBarState(apply);
     window.addEventListener("keydown", onKey);
     onCleanup(() => {
-      unlisten.then((off) => off());
+      unlisten();
       window.removeEventListener("keydown", onKey);
     });
   });
