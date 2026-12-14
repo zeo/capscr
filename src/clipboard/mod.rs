@@ -343,19 +343,7 @@ fn validate_filename(filename: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn save_image<P: AsRef<Path>>(
-    image: &RgbaImage,
-    path: P,
-    format: crate::config::ImageFormat,
-    quality: u8,
-) -> Result<()> {
-    use image::codecs::jpeg::JpegEncoder;
-    use image::ImageEncoder;
-    use std::fs::OpenOptions;
-    use std::io::BufWriter;
-
-    let path = path.as_ref();
-
+fn prepare_image_save(image: &RgbaImage, path: &Path) -> Result<()> {
     let filename = path
         .file_name()
         .ok_or_else(|| anyhow!("Invalid filename"))?
@@ -375,6 +363,47 @@ pub fn save_image<P: AsRef<Path>>(
             std::fs::create_dir_all(parent)?;
         }
     }
+
+    Ok(())
+}
+
+// The annotation sibling ends in .tmp so History cannot pick it up before
+// the atomic rename. Don't ask the image library to guess from that suffix.
+pub(crate) fn save_staged_image(
+    image: &RgbaImage,
+    path: &Path,
+    format: crate::config::ImageFormat,
+    quality: u8,
+) -> Result<()> {
+    use crate::config::ImageFormat;
+
+    let encoder = match format {
+        ImageFormat::Png => image::ImageFormat::Png,
+        ImageFormat::Gif => image::ImageFormat::Gif,
+        ImageFormat::Webp => image::ImageFormat::WebP,
+        ImageFormat::Bmp => image::ImageFormat::Bmp,
+        ImageFormat::Avif => image::ImageFormat::Avif,
+        // These already use explicit, quality-aware encoders.
+        ImageFormat::Jpeg | ImageFormat::Jxl => return save_image(image, path, format, quality),
+    };
+    prepare_image_save(image, path)?;
+    image.save_with_format(path, encoder)?;
+    Ok(())
+}
+
+pub fn save_image<P: AsRef<Path>>(
+    image: &RgbaImage,
+    path: P,
+    format: crate::config::ImageFormat,
+    quality: u8,
+) -> Result<()> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::ImageEncoder;
+    use std::fs::OpenOptions;
+    use std::io::BufWriter;
+
+    let path = path.as_ref();
+    prepare_image_save(image, path)?;
 
     match format {
         crate::config::ImageFormat::Png => {
@@ -486,6 +515,30 @@ fn should_emit(title: &str, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_annotation_matches_the_normal_encoder_despite_tmp_suffix() {
+        use crate::config::ImageFormat;
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = RgbaImage::from_fn(11, 7, |x, y| {
+            image::Rgba([x as u8, 217, y as u8, (x * y) as u8])
+        });
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Gif,
+            ImageFormat::Webp,
+            ImageFormat::Bmp,
+            ImageFormat::Jpeg,
+        ] {
+            let path = dir.path().join(format!("shot.{}", format.extension()));
+            let tmp = dir.path().join(".shot.123.capture.tmp");
+            save_image(&image, &path, format, 73).unwrap();
+            save_staged_image(&image, &tmp, format, 73).unwrap();
+            assert_eq!(std::fs::read(&tmp).unwrap(), std::fs::read(&path).unwrap());
+            std::fs::remove_file(tmp).unwrap();
+        }
+    }
 
     #[test]
     fn unique_filepath_claims_the_name_then_a_numbered_one() {

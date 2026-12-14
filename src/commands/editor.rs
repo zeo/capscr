@@ -179,7 +179,7 @@ fn save_staged_annotation(
         let img = image::load_from_memory(bytes)
             .map_err(|e| e.to_string())?
             .into_rgba8();
-        crate::clipboard::save_image(&img, &tmp, config.output.format, config.output.quality)
+        crate::clipboard::save_staged_image(&img, &tmp, config.output.format, config.output.quality)
             .map_err(|e| format!("{e:#}"))?;
         std::fs::rename(&tmp, &dest).map_err(|e| format!("rename failed: {e}"))?;
         Ok(img.dimensions())
