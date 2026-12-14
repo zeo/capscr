@@ -1,0 +1,50 @@
+name: Windows idle diagnostics
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['ci/idle/**', '.github/workflows/idle.yml', 'src/recbar.rs']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capscr-idle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch the shared process-tree sampler
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zeo/termie
+          ref: decacd6b101b10cc1605d022d87da3720d94660c
+          sparse-checkout: tests/idle
+          path: .sampler
+          persist-credentials: false
+      - name: Test memory accounting
+        shell: powershell
+        run: ./.sampler/tests/idle/test-process-memory.ps1
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      # devtools enables the isolated CAPSCR_HOME profile; never ship this build.
+      - run: cargo build --release --locked --bin capscr --features devtools
+      - name: Measure startup, hub, taskbar, tray and recording controls
+        shell: powershell
+        timeout-minutes: 8
+        run: ./ci/idle/windows.ps1
