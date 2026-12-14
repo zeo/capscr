@@ -30,6 +30,7 @@ import {
 import { Titlebar } from "../components/Titlebar";
 import {
   bboxOf,
+  extendPenDraft,
   handleAt,
   handlesOf,
   clipBox,
@@ -1036,10 +1037,7 @@ export function Editor() {
     if (d.kind === "arrow" || d.kind === "line" || d.kind === "highlight") {
       setDraft({ ...d, to: p });
     } else if (d.kind === "pen") {
-      const last = d.points[d.points.length - 1];
-      // skip sub-pixel jitter so long strokes stay small in memory
-      if (Math.hypot(p.x - last.x, p.y - last.y) < 2) return;
-      setDraft({ ...d, points: [...d.points, p] });
+      setDraft(extendPenDraft(d, p));
     } else if (d.kind === "rect" || d.kind === "blur" || d.kind === "ellipse" || d.kind === "crop") {
       const { start } = active;
       setDraft({

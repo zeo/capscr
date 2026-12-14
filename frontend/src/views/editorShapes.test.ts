@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   bboxOf,
+  extendPenDraft,
   clipBox,
   handleAt,
   handlesOf,
@@ -11,6 +12,7 @@ import {
   restyleOp,
   type MeasureText,
   type Op,
+  type PenOp,
   type RectOp,
 } from "./editorShapes";
 
@@ -47,6 +49,26 @@ describe("hitTest", () => {
     const below: Op = { ...rect, origin: { x: 0, y: 0 } };
     expect(hitTestTop([below, rect], { x: 60, y: 30 }, measure)).toBe(1);
     expect(hitTestTop([below, rect], { x: 500, y: 500 }, measure)).toBeNull();
+  });
+});
+
+describe("freehand pen", () => {
+  it("reuses the draft buffer, notifying only on accepted points", () => {
+    const draft: PenOp = { kind: "pen", points: [{ x: 1, y: 1 }], width: 3, color: "#000" };
+    expect(extendPenDraft(draft, { x: 2, y: 2 })).toBe(draft);
+    const next = extendPenDraft(draft, { x: 3, y: 1 });
+    expect(next).not.toBe(draft);
+    expect(next.points).toBe(draft.points);
+    expect(next.points).toEqual([{ x: 1, y: 1 }, { x: 3, y: 1 }]);
+    expect(extendPenDraft(next, { x: 4, y: 1 })).toBe(next);
+  });
+
+  it("bounds long strokes without spreading them as function arguments", () => {
+    const points = Array(150_000).fill({ x: 10, y: 2 });
+    points[0] = { x: -4, y: 10 };
+    points[points.length - 1] = { x: 2, y: -3 };
+    expect(bboxOf({ kind: "pen", points, width: 2, color: "#000" }, measure))
+      .toEqual({ x: -9, y: -8, w: 24, h: 23 });
   });
 });
 

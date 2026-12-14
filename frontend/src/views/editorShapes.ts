@@ -76,6 +76,15 @@ export interface PenOp extends Stroke {
   points: Point[];
 }
 
+// only the live draft owns this array; pointer-up retires the draft
+// before adding it to history. notify Solid without copying every point
+export function extendPenDraft(draft: PenOp, p: Point): PenOp {
+  const last = draft.points[draft.points.length - 1];
+  if (last && Math.hypot(p.x - last.x, p.y - last.y) < 2) return draft;
+  draft.points.push(p);
+  return { ...draft };
+}
+
 export type Op =
   | ArrowOp
   | RectOp
@@ -153,12 +162,16 @@ export function bboxOf(op: Op, measure: MeasureText): Box {
       return { x: b.x - 4, y: b.y - 4, w: b.w + 8, h: b.h + 8 };
     }
     case "pen": {
-      const xs = op.points.map((p) => p.x);
-      const ys = op.points.map((p) => p.y);
+      // long strokes can exceed the argument limit of Math.min(...points)
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of op.points) {
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x);
+        maxY = Math.max(maxY, p.y);
+      }
       const pad = op.width / 2 + 4;
-      const minX = Math.min(...xs);
-      const minY = Math.min(...ys);
-      return { x: minX - pad, y: minY - pad, w: Math.max(...xs) - minX + pad * 2, h: Math.max(...ys) - minY + pad * 2 };
+      return { x: minX - pad, y: minY - pad, w: maxX - minX + pad * 2, h: maxY - minY + pad * 2 };
     }
     case "text": {
       const { w, h } = measure(op);
