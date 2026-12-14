@@ -29,24 +29,50 @@ public static class CapscrProbe {
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
     [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);
-    // Reject a blank client on first show and restore. Never save any pixels.
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr target, int x, int y, int w, int h,
+        IntPtr source, int sx, int sy, uint operation);
+    // One coherent client frame rather than hundreds of synchronous screen
+    // reads across repaints. Only keep a count; never log or persist pixels.
+    public static string PaintStatus;
     public static bool Painted(uint owner, IntPtr hwnd) {
         uint pid;
         Rect size;
         GetWindowThreadProcessId(hwnd, out pid);
+        PaintStatus = "missing or hidden client";
         if (pid != owner || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetClientRect(hwnd, out size)) return false;
+        int w = size.Right, h = size.Bottom;
+        PaintStatus = w + "x" + h + " foreground=" + (hwnd == GetForegroundWindow());
+        if (w < 100 || h < 100 || w > 8192 || h > 8192) return false;
         IntPtr dc = GetDC(hwnd);
         if (dc == IntPtr.Zero) return false;
+        IntPtr sample = IntPtr.Zero, bitmap = IntPtr.Zero, old = IntPtr.Zero;
         try {
+            sample = CreateCompatibleDC(dc);
+            bitmap = CreateCompatibleBitmap(dc, w, h);
+            if (sample == IntPtr.Zero || bitmap == IntPtr.Zero) return false;
+            old = SelectObject(sample, bitmap);
+            if (old == IntPtr.Zero || !BitBlt(sample, 0, 0, w, h, dc, 0, 0, 0x00CC0020)) return false;
             var colors = new System.Collections.Generic.HashSet<uint>();
-            for (int y = 2; y < 19; y++) {
-                for (int x = 1; x < 32; x++) {
-                    uint pixel = GetPixel(dc, x * size.Right / 32, y * size.Bottom / 20);
+            for (int y = h / 10; y < h - h / 10; y += Math.Max(1, h / 96)) {
+                for (int x = w / 20; x < w - w / 20; x += Math.Max(1, w / 160)) {
+                    uint pixel = GetPixel(sample, x, y);
                     if (pixel != uint.MaxValue && colors.Add(pixel) && colors.Count >= 4) return true;
                 }
             }
+            PaintStatus += " sampled colors=" + colors.Count;
             return false;
-        } finally { ReleaseDC(hwnd, dc); }
+        } finally {
+            if (old != IntPtr.Zero) SelectObject(sample, old);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (sample != IntPtr.Zero) DeleteDC(sample);
+            ReleaseDC(hwnd, dc);
+        }
     }
     public static bool Send(uint owner, IntPtr hwnd, uint msg, uint key) {
         uint pid;
@@ -95,13 +121,19 @@ function Wait-Window([string]$Name, [string]$Expected) {
     throw "$Name failed to reach responsive $Expected state (last: $actual)"
 }
 
-function Wait-Paint([IntPtr]$Handle) {
+$renderIssues = [Collections.Generic.List[string]]::new()
+function Wait-Paint([IntPtr]$Handle, [string]$Phase) {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     do {
-        if ([CapscrProbe]::Painted($app.Id, $Handle)) { return }
-        Start-Sleep -Milliseconds 50
+        if ([CapscrProbe]::Painted($app.Id, $Handle)) {
+            Write-Output "Nonblank $Phase after $($deadline.ElapsedMilliseconds) ms: $([CapscrProbe]::PaintStatus)"
+            return
+        }
+        Start-Sleep -Milliseconds 100
     } while ($deadline.Elapsed.TotalSeconds -lt 10 -and !$app.HasExited)
-    throw 'Hub client did not paint'
+    $issue = "No nonblank $Phase client: $([CapscrProbe]::PaintStatus)"
+    Write-Warning $issue
+    $renderIssues.Add($issue)
 }
 
 function Close-ToTray([IntPtr]$Handle) {
@@ -204,7 +236,7 @@ function Wait-Thumbnail {
         if ((Get-ThumbnailCount) -gt $initialThumbs) { return }
         Start-Sleep -Milliseconds 40
     } while ($timer.ElapsedMilliseconds -lt 10000)
-    throw 'No generated history thumbnail: cannot verify loaded content'
+    $renderIssues.Add('No generated history thumbnail: cannot verify loaded content')
 }
 
 $profileDir = Join-Path $env:RUNNER_TEMP ("capscr-idle-" + [guid]::NewGuid().ToString('N'))
@@ -246,10 +278,11 @@ try {
     if ($WithHistory) {
         # File availability is not first paint.
         Wait-Thumbnail
-        Write-Output "Hub responsive and first thumbnail cached since jump (ms): $($timer.ElapsedMilliseconds)"
+        if ((Get-ThumbnailCount) -gt $initialThumbs) {
+            Write-Output "Hub responsive and first thumbnail cached since jump (ms): $($timer.ElapsedMilliseconds)"
+        }
     }
-    Wait-Paint $hub
-    Write-Output "Verified nonblank hub since jump (ms): $($timer.ElapsedMilliseconds)"
+    Wait-Paint $hub 'first-show'
     Measure-Phase 'visible' 'visible'
     if ($WithHistory) { Write-Output "Thumbnails after show: $((Get-ThumbnailCount) - $initialThumbs)" }
     if (![CapscrProbe]::ShowWindowAsync($hub, 6)) { throw 'Minimize failed' }
@@ -259,7 +292,7 @@ try {
     if (![CapscrProbe]::ShowWindowAsync($hub, 9)) { throw 'Restore failed' }
     $hub = Wait-Window 'capscr' 'visible'
     Write-Output "Responsive after restore (ms): $($timer.ElapsedMilliseconds)"
-    Wait-Paint $hub
+    Wait-Paint $hub 'restore'
     Measure-Phase 'restored' 'visible'
     Close-ToTray $hub
     Measure-Phase 'closed-to-tray' $trayState
@@ -267,8 +300,7 @@ try {
     Invoke-Jump '--jump=hub'
     $hub = Wait-Window 'capscr' 'visible'
     Write-Output "Responsive hub after reopen (ms): $($timer.ElapsedMilliseconds)"
-    Wait-Paint $hub
-    Write-Output "Verified nonblank hub after reopen (ms): $($timer.ElapsedMilliseconds)"
+    Wait-Paint $hub 'reopen'
     Measure-Phase 'reopened' 'visible'
     if (!$WithHistory) {
         Test-RecordingBar 'first'
@@ -282,3 +314,4 @@ try {
     $app.Dispose()
 }
 Write-Output ("Binary SHA256: {0}; Windows: {1}" -f (Get-FileHash $info.FileName).Hash, [Environment]::OSVersion.Version)
+if ($renderIssues.Count) { throw ($renderIssues -join '; ') }

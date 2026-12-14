@@ -53,20 +53,25 @@ jobs:
       - run: npm run build
         working-directory: frontend
       # devtools enables the isolated CAPSCR_HOME profile; never ship this build.
-      - run: cargo build --release --locked --bin capscr --features devtools
+      - id: build
+        run: cargo build --release --locked --bin capscr --features devtools
       - name: Measure startup, hub, taskbar, tray and recording controls
+        if: "!cancelled() && steps.build.outcome == 'success'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1
       - name: Measure the same binary with free memory when hidden enabled
+        if: "!cancelled() && steps.build.outcome == 'success'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1 -FreeMemory
       - name: Measure an isolated saved library and first thumbnail
+        if: "!cancelled() && steps.build.outcome == 'success'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1 -WithHistory
       - name: Repeat the library profile with free memory when hidden enabled
+        if: "!cancelled() && steps.build.outcome == 'success'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1 -WithHistory -FreeMemory
