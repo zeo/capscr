@@ -356,13 +356,16 @@ pub fn orient_captured_image(
         // dimensions swapped — monitor is in portrait. query the actual
         // rotation so we know whether to spin 90° or 270°.
         let rotation = current_monitor_rotation_at(monitor_x, monitor_y);
-        let rotated = match rotation {
-            MonitorRotation::Rotate90 => image::imageops::rotate90(&img),
-            MonitorRotation::Rotate270 => image::imageops::rotate270(&img),
-            // unknown or 180° (which preserves dimensions): default to 270°
-            // because that's the most common physical-portrait orientation
-            // for desktop monitors mounted on a stand.
-            _ => image::imageops::rotate270(&img),
+        // Unknown/180° default to 270°, the common physical portrait
+        // orientation for desktop monitors mounted on a stand.
+        let clockwise = rotation == MonitorRotation::Rotate90;
+        // Keep the simple rotations below the large-frame crossover.
+        let rotated = if u64::from(iw) * u64::from(ih) >= 6_000_000 {
+            transpose_output(&img, clockwise, !clockwise)
+        } else if clockwise {
+            image::imageops::rotate90(&img)
+        } else {
+            image::imageops::rotate270(&img)
         };
         tracing::info!(
             "orient_captured_image: captured {iw}x{ih}, expected {expected_w}x{expected_h}, applied {:?}",
@@ -373,7 +376,7 @@ pub fn orient_captured_image(
     if iw == expected_w && ih == expected_h * 2 {
         // dimensions doubled vertically (some xcap quirk on certain
         // configurations); take the top half.
-        return image::imageops::crop_imm(&img, 0, 0, iw, expected_h).to_image();
+        return crop_rgba(&img, 0, 0, iw, expected_h);
     }
     tracing::warn!(
         "orient_captured_image: captured {iw}x{ih} doesn't match expected {expected_w}x{expected_h} and isn't a swap — passing through unchanged",
@@ -754,7 +757,7 @@ pub(crate) fn apply_output_transform(
 // Quarter-turns, including reflection before rotation, are transposes with
 // a choice of row and column direction. Work on a band of source rows at
 // a time to keep adjacent source pixels hot and write contiguous runs.
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn transpose_output(frame: &RgbaImage, reverse_x: bool, reverse_y: bool) -> RgbaImage {
     use image::GenericImageView;
 
@@ -1214,6 +1217,22 @@ mod tests {
             assert_eq!(crop.color_space(), expected.color_space());
             assert_eq!(crop.as_raw(), expected.as_raw());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_monitor_reuses_pixels_and_doubled_height_takes_only_the_top_half() {
+        let mut frame = RgbaImage::from_fn(11, 14, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x * y) as u8])
+        });
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        let pixels = frame.as_raw().as_ptr();
+        let exact = orient_captured_image(frame, 11, 14, 0, 0);
+        assert_eq!(pixels, exact.as_raw().as_ptr());
+        let expected = image::imageops::crop_imm(&exact, 0, 0, 11, 7).to_image();
+        let top = orient_captured_image(exact, 11, 7, 0, 0);
+        assert_eq!(top.color_space(), expected.color_space());
+        assert_eq!(top, expected);
     }
 
     #[cfg(target_os = "linux")]
