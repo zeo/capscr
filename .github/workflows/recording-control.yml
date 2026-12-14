@@ -1,0 +1,41 @@
+name: Windows recording control
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'ci/recording-control/**'
+      - '.github/workflows/recording-control.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          key: capscr-recording-control
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      # Trace only in the disposable checkout. Never package or upload this build.
+      - run: python ci/recording-control/observe.py
+      - run: cargo build --release --locked --bin capscr --features devtools
+      - name: Verify native drag, arm, cancel and repeat from tray
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./ci/recording-control/probe.ps1
