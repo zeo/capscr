@@ -698,13 +698,15 @@ fn wlroots_freeze_output(name: &str) -> Result<RgbaImage> {
 // orientation, mirroring libwayshot's composite path
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_output_transform(
-    frame: RgbaImage,
+    mut frame: RgbaImage,
     transform: wayland_client::protocol::wl_output::Transform,
 ) -> RgbaImage {
     use wayland_client::protocol::wl_output::Transform;
     // A banded pass pays off on large frames or when it can fuse the
     // horizontal reflection. Keep the simple rotations for smaller inputs.
     let large = u64::from(frame.width()) * u64::from(frame.height()) >= 4_000_000;
+    // Keep the compacting copy for padded or overallocated buffers.
+    let dense = frame.as_raw().capacity() == frame.width() as usize * frame.height() as usize * 4;
     match transform {
         Transform::_90 if large => transpose_output(&frame, true, false),
         Transform::_270 if large => transpose_output(&frame, false, true),
@@ -712,6 +714,34 @@ pub(crate) fn apply_output_transform(
         Transform::_270 => image::imageops::rotate270(&frame),
         Transform::Flipped90 => transpose_output(&frame, true, true),
         Transform::Flipped270 => transpose_output(&frame, false, false),
+        Transform::_180 if dense => {
+            frame.as_mut().as_chunks_mut::<4>().0.reverse();
+            frame
+        }
+        Transform::Flipped if dense => {
+            let width = (frame.width() as usize).max(1);
+            let pixels = frame.as_mut().as_chunks_mut::<4>().0;
+            for row in pixels.chunks_exact_mut(width) {
+                row.reverse();
+            }
+            frame
+        }
+        Transform::Flipped180 if dense => {
+            // Horizontal reflection followed by a half-turn only swaps rows.
+            let width = frame.width() as usize;
+            if width != 0 {
+                let split = (frame.height() as usize / 2) * width;
+                let pixels = frame.as_mut().as_chunks_mut::<4>().0;
+                let (top, bottom) = pixels.split_at_mut(split);
+                for (a, b) in top
+                    .chunks_exact_mut(width)
+                    .zip(bottom.rchunks_exact_mut(width))
+                {
+                    a.swap_with_slice(b);
+                }
+            }
+            frame
+        }
         Transform::_180 => image::imageops::rotate180(&frame),
         Transform::Flipped => image::imageops::flip_horizontal(&frame),
         Transform::Flipped180 => {
@@ -1212,6 +1242,27 @@ mod tests {
             let actual = apply_output_transform(frame.clone(), transform);
             assert_eq!(actual.color_space(), expected.color_space());
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_shape_transforms_only_reuse_exact_pixel_buffers() {
+        use wayland_client::protocol::wl_output::Transform;
+
+        for transform in [Transform::_180, Transform::Flipped, Transform::Flipped180] {
+            for (tail, spare) in [(0, 0), (0, 7), (3, 0)] {
+                let mut raw = Vec::with_capacity(7 * 5 * 4 + tail + spare);
+                raw.resize(7 * 5 * 4 + tail, 77);
+                let frame = RgbaImage::from_raw(7, 5, raw).unwrap();
+                let pixels = frame.as_raw().as_ptr();
+                let result = apply_output_transform(frame, transform);
+                if tail + spare == 0 {
+                    assert_eq!(result.as_raw().as_ptr(), pixels);
+                }
+                assert_eq!(result.as_raw().len(), 7 * 5 * 4);
+                assert_eq!(result.as_raw().capacity(), 7 * 5 * 4);
+            }
         }
     }
 
