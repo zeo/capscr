@@ -1,0 +1,88 @@
+name: Windows synthetic GIF smoke
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'ci/recording-smoke/**'
+      - '.github/workflows/recording-smoke.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # The reverted tree is only a detached, disposable test fixture. Do not
+      # copy its source to the primary checkout, cache its executable or ship it.
+      - name: Fetch the exact timed-release fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d6efb03cc64fab32e14376566117f97215e00e94
+          path: .candidate
+          persist-credentials: false
+      - name: Require the reviewed source pair and matching build inputs
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD:src) -ne '6e0bd5f7245c3ada767a7b1329152579fd46ad76' -or
+              (git -C .candidate rev-parse HEAD:src) -ne 'a123735c91a09d1ad1be7ccb7cbbd1ac24b0a13f') {
+            throw 'Not the reviewed control and candidate pair'
+          }
+          foreach ($path in 'Cargo.lock','Cargo.toml','frontend','build.rs','icons') {
+            if ((git rev-parse "HEAD:$path") -ne (git -C .candidate rev-parse "HEAD:$path")) {
+              throw "Mismatched input: $path"
+            }
+          }
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          key: capscr-recording-control
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      # Use the same embedded assets and instrumentation. Share compiled
+      # dependencies but force a fresh link of Capscr for the second build.
+      - run: python ci/recording-smoke/prepare.py
+      - run: cargo build --release --locked --bin capscr --features devtools
+      - name: Isolate the control and prepare the second worktree
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/control","$env:RUNNER_TEMP/candidate" | Out-Null
+          Copy-Item target/release/capscr.exe "$env:RUNNER_TEMP/control/capscr.exe"
+          Copy-Item -Recurse frontend/dist .candidate/frontend/dist
+          cargo clean --release -p capscr
+      - run: python ../ci/recording-smoke/prepare.py
+        working-directory: .candidate
+      - run: cargo build --release --locked --bin capscr --features devtools --target-dir "$env:GITHUB_WORKSPACE/target"
+        working-directory: .candidate
+        shell: pwsh
+      - name: Verify the two test binaries
+        shell: pwsh
+        id: pair
+        run: |
+          Copy-Item target/release/capscr.exe "$env:RUNNER_TEMP/candidate/capscr.exe"
+          $hashes = Get-FileHash "$env:RUNNER_TEMP/control/capscr.exe","$env:RUNNER_TEMP/candidate/capscr.exe"
+          $hashes | Format-List
+          if ($hashes.Count -ne 2 -or $hashes[0].Hash -eq $hashes[1].Hash) { throw 'Expected distinct builds' }
+      - name: Control - synthetic local GIF through pause, resume, save and rearm
+        if: "!cancelled() && steps.pair.outcome == 'success'"
+        shell: powershell
+        timeout-minutes: 4
+        run: ./ci/recording-smoke/smoke.ps1 -Build control
+      - name: Candidate - synthetic local GIF through pause, resume, save and rearm
+        if: "!cancelled() && steps.pair.outcome == 'success'"
+        shell: powershell
+        timeout-minutes: 4
+        run: ./ci/recording-smoke/smoke.ps1 -Build candidate
