@@ -179,19 +179,40 @@ function Invoke-Jump([string]$Argument) {
     }
 }
 
-function Test-RecordingBar([string]$Pass) {
+function Initialize-ArmInput {
+    # Share the tested SendInput path, not the paired workflow or its launch script.
+    $tokens = $errors = $null
+    $path = (Resolve-Path './ci/recording-control/probe.ps1').Path
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+    $source = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.Value.Contains('public static class ArmProbe')
+    }, $true)
+    if ($errors.Count -or !$source) { throw 'Missing validated native drag helper' }
+    Add-Type -TypeDefinition $source.Value
+}
+
+function Test-RecordingBar([string]$Pass, [switch]$Routed) {
     # Use the real selector on the runner desktop. Arm only, never begin a recording.
     Invoke-Jump '--task=gif-save'
     $selector = Wait-Window 'UnifiedSelectorClass' 'visible'
-    if (![CapscrProbe]::SetCursorPos(80, 80) -or ![CapscrProbe]::Send($app.Id, $selector, 0x201, 0)) {
-        throw 'Could not begin region selection'
-    }
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    if (![CapscrProbe]::SetCursorPos(440, 320) -or ![CapscrProbe]::Send($app.Id, $selector, 0x202, 0)) {
-        throw 'Could not finish region selection'
+    if ($Routed) {
+        [ArmProbe]::Drag($app.Id, $selector)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $null = Wait-Window 'UnifiedSelectorClass' 'absent'
+    } else {
+        if (![CapscrProbe]::SetCursorPos(80, 80) -or ![CapscrProbe]::Send($app.Id, $selector, 0x201, 0)) {
+            throw 'Could not begin region selection'
+        }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        if (![CapscrProbe]::SetCursorPos(440, 320) -or ![CapscrProbe]::Send($app.Id, $selector, 0x202, 0)) {
+            throw 'Could not finish region selection'
+        }
     }
     $frame = Wait-Window 'RecordingFrameClass' 'visible'
-    $null = Wait-Window 'capscr recording' 'visible'
+    $bar = Wait-Window 'capscr recording' 'visible'
+    if ($frame -eq $bar) { throw 'Expected distinct recording frame and control bar' }
     Write-Output "$Pass responsive recording window (ms): $($timer.ElapsedMilliseconds)"
     if (![CapscrProbe]::Send($app.Id, $frame, 0x100, 27)) { throw 'Could not cancel armed frame' }
     $null = Wait-Window 'RecordingFrameClass' 'absent'
@@ -307,7 +328,18 @@ try {
         Test-RecordingBar 'repeat'
         $idleBar = 'hidden'
         Close-ToTray $hub
+        if ($FreeMemory) { Write-Output 'free-post-arm-tray: warm bar during 30s grace period' }
         Measure-Phase 'post-arm-tray' $trayState
+        if ($FreeMemory) {
+            # Start the same 15s settle + 5 samples only after native retirement.
+            $null = Wait-Window 'capscr recording' 'absent'
+            $idleBar = 'absent'
+            Measure-Phase 'post-expiry-tray' $trayState
+            Initialize-ArmInput
+            $null = Wait-Window 'capscr recording' 'absent'
+            Test-RecordingBar 'post-expiry' -Routed
+            Write-Output 'Verified cold rearm and Escape after idle release'
+        }
     }
 } finally {
     if (!$app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
