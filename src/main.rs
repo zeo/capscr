@@ -183,7 +183,13 @@ fn main() {
         .on_start(move |app| start(app, autostart_desired, initial_tasks, initial_jump))
         .on_window_opened(commands::window_opened)
         .on_close_requested(commands::close_requested)
-        .on_closed(|_, label| commands::window_closed(label))
+        .on_closed(|_app, label| {
+            #[cfg(windows)]
+            if label == recbar::LABEL {
+                recbar::closed(_app);
+            }
+            commands::window_closed(label);
+        })
         .on_file_drop(|_, label, paths| commands::files_dropped(label, paths));
     // import editor tool settings stored in the previous webview2 profile
     #[cfg(windows)]

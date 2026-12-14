@@ -7,6 +7,7 @@ on:
       - 'ci/idle/**'
       - '.github/workflows/idle.yml'
       - 'src/recbar.rs'
+      - 'src/recbar/**'
       - 'src/commands/hub.rs'
       - 'frontend/src/captureHistory.ts'
       - 'frontend/src/firstHubShow.ts'
@@ -26,6 +27,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      # Focus a single-change run on the affected profile. Manual, shared
+      # harness and multi-commit pushes still run the complete matrix.
+      - name: Select profiles
+        id: scope
+        shell: powershell
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $scope = 'all'
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and (git rev-parse HEAD~1) -eq $env:BEFORE) {
+              $files = @(git diff --name-only HEAD~1 HEAD)
+              $bar = $files -match '^src/recbar(\.rs|/)'
+              $history = $files -match '^(src/commands/hub\.rs|frontend/src/(captureHistory|firstHubShow)\.ts|ci/idle/history-)'
+              if ($bar -and !$history) { $scope = 'bar' }
+              if ($history -and !$bar) { $scope = 'history' }
+          }
+          "profiles=$scope" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Fetch the shared process-tree sampler
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -56,22 +75,22 @@ jobs:
       - id: build
         run: cargo build --release --locked --bin capscr --features devtools
       - name: Measure startup, hub, taskbar, tray and recording controls
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.build.outcome == 'success' && steps.scope.outputs.profiles != 'history'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1
       - name: Measure the same binary with free memory when hidden enabled
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.build.outcome == 'success' && steps.scope.outputs.profiles != 'history'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1 -FreeMemory
       - name: Measure an isolated saved library and first thumbnail
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.build.outcome == 'success' && steps.scope.outputs.profiles != 'bar'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1 -WithHistory
       - name: Repeat the library profile with free memory when hidden enabled
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.build.outcome == 'success' && steps.scope.outputs.profiles != 'bar'"
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1 -WithHistory -FreeMemory
