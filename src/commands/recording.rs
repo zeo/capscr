@@ -395,10 +395,6 @@ pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Resul
     #[cfg(windows)]
     crate::recbar::prewarm(app);
     let selection = UnifiedSelector::select(None);
-    #[cfg(windows)]
-    if !matches!(selection, SelectionResult::Region(_)) {
-        crate::recbar::selection_cancelled(app);
-    }
 
     let region = match selection {
         SelectionResult::Region(r) => r,

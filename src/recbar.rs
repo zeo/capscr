@@ -13,9 +13,6 @@ use std::time::Instant;
 #[cfg(windows)]
 use crate::overlay::recording::{windows_impl as frame, FrameEvent, FrameMode};
 
-#[cfg(any(windows, test))]
-mod lease;
-
 pub const LABEL: &str = "recbar";
 
 struct Session {
@@ -188,18 +185,11 @@ pub fn cancel(app: &AppHandle) {
 }
 
 pub fn finish(app: &AppHandle) {
-    let mut session = SESSION.lock().unwrap();
-    *session = None;
-    // Invalidate this use before another trigger can see an empty session.
-    #[cfg(windows)]
-    let ticket = bar::idle();
-    drop(session);
+    *SESSION.lock().unwrap() = None;
     crate::overlay::RecordingOverlay::stop();
     #[cfg(windows)]
     hide_bar();
     publish(app);
-    #[cfg(windows)]
-    bar::release_later(app, ticket);
 }
 
 pub fn recbar_status() -> BarState {
@@ -260,8 +250,8 @@ mod bar {
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsWindowVisible, SetWindowPos, ShowWindowAsync, HWND_TOPMOST,
-        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        GetWindowRect, SetWindowPos, ShowWindowAsync, HWND_TOPMOST, SWP_ASYNCWINDOWPOS,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     };
 
     // logical size; keep in sync with .recbar-wide in shared.css
@@ -271,68 +261,8 @@ mod bar {
     // read once the window is open, so the frame thread never waits on the loop
     static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 
-    static LEASE: Mutex<lease::Lease> = Mutex::new(lease::Lease::new());
-
+    // reuse the hidden bar on subsequent recording selections
     pub fn prewarm(app: &AppHandle) {
-        if LEASE.lock().unwrap().acquire() {
-            ensure_open(app);
-        }
-    }
-
-    pub fn closed(app: &AppHandle) {
-        BAR_HWND.store(0, Ordering::SeqCst);
-        if LEASE.lock().unwrap().closed() {
-            ensure_open(app);
-        }
-    }
-
-    pub(super) fn idle() -> u64 {
-        LEASE.lock().unwrap().idle()
-    }
-
-    fn release_enabled() -> bool {
-        app_state()
-            .config
-            .lock()
-            .unwrap()
-            .ui
-            .free_memory_when_hidden
-    }
-
-    pub fn selection_cancelled(app: &AppHandle) {
-        release_later(app, idle());
-    }
-
-    pub(super) fn release_later(app: &AppHandle, ticket: u64) {
-        if !release_enabled() {
-            return;
-        }
-        // Keep quick retries warm. Recheck the preference and the native
-        // window, then reserve the close before dispatching it to the UI.
-        let app = app.clone();
-        crate::runtime().spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            if !release_enabled() || SESSION.lock().unwrap().is_some() {
-                return;
-            }
-            let (Some(windows), Some(handle)) = (app.windows(), hwnd()) else {
-                return;
-            };
-            if unsafe { IsWindowVisible(handle).as_bool() } {
-                return;
-            }
-            {
-                let mut lease = LEASE.lock().unwrap();
-                if !lease.retire(ticket) {
-                    return;
-                }
-                BAR_HWND.store(0, Ordering::SeqCst);
-            }
-            windows.close(LABEL);
-        });
-    }
-
-    fn ensure_open(app: &AppHandle) {
         let Some(windows) = app.windows() else {
             return;
         };
@@ -419,6 +349,6 @@ mod bar {
 }
 
 #[cfg(windows)]
-pub use bar::{closed, opened, prewarm, selection_cancelled};
-#[cfg(windows)]
 use bar::{hide_bar, place_bar};
+#[cfg(windows)]
+pub use bar::{opened, prewarm};

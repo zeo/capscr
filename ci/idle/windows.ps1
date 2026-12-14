@@ -109,7 +109,7 @@ function Get-State([IntPtr]$Handle) {
     return 'visible'
 }
 
-function Wait-Window([string]$Name, [string]$Expected, [int]$TimeoutSeconds = 30) {
+function Wait-Window([string]$Name, [string]$Expected) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $handle = Find-Window $Name
@@ -117,7 +117,7 @@ function Wait-Window([string]$Name, [string]$Expected, [int]$TimeoutSeconds = 30
         if ($actual -eq $Expected -and
             ($actual -eq 'absent' -or [CapscrProbe]::Send($app.Id, $handle, 0, 0))) { return $handle }
         Start-Sleep -Milliseconds 50
-    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+    } while ($timer.Elapsed.TotalSeconds -lt 30)
     throw "$Name failed to reach responsive $Expected state (last: $actual)"
 }
 
@@ -193,11 +193,9 @@ function Test-RecordingBar([string]$Pass) {
     $frame = Wait-Window 'RecordingFrameClass' 'visible'
     $null = Wait-Window 'capscr recording' 'visible'
     Write-Output "$Pass responsive recording window (ms): $($timer.ElapsedMilliseconds)"
-    $timer.Restart()
     if (![CapscrProbe]::Send($app.Id, $frame, 0x100, 27)) { throw 'Could not cancel armed frame' }
     $null = Wait-Window 'RecordingFrameClass' 'absent'
     $null = Wait-Window 'capscr recording' 'hidden'
-    Write-Output "$Pass cancelled and hidden (ms): $($timer.ElapsedMilliseconds)"
 }
 
 # A private NTFS fixture. Duplicate pixel data via hard links, not 220 MB of copies.
@@ -309,16 +307,7 @@ try {
         Test-RecordingBar 'repeat'
         $idleBar = 'hidden'
         Close-ToTray $hub
-        # Same process before release (~20 s after the last cancel) and
-        # after it. Never compare the cold profile to another runner.
         Measure-Phase 'post-arm-tray' $trayState
-        if ($FreeMemory) {
-            $null = Wait-Window 'capscr recording' 'absent' 45
-            $idleBar = 'absent'
-            Measure-Phase 'released-post-arm-tray' $trayState
-            Test-RecordingBar 'recreated'
-            $null = Wait-Window 'capscr recording' 'absent' 45
-        }
     }
 } finally {
     if (!$app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
