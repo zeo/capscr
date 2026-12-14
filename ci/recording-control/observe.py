@@ -42,6 +42,11 @@ fn arm_probe(line: &str) {
            'if std::env::var_os("CAPSCR_HOME").is_some() {\n'
            '    crate::arm_probe("unexpected start");\n'
            '    anyhow::bail!("recording disabled in diagnostic");\n}')
+    bar = "src/recbar.rs"
+    insert(bar, "BAR_HWND.store(hwnd, Ordering::SeqCst);",
+           'crate::arm_probe(&format!("bar opened {hwnd}"));')
+    if Path("src/recbar/lease.rs").is_file():
+        insert(bar, "pub fn closed(app: &AppHandle) {", 'crate::arm_probe("bar closed");')
     frame = "src/overlay/recording.rs"
     insert(frame, "pub fn arm(region: Rectangle, on_event: EventCallback) {",
            'crate::arm_probe(&format!("region {} {} {} {}; prior running={}", '

@@ -1,9 +1,21 @@
 # Native mouse input only on a fresh, disposable runner. No desktop images are saved.
+param(
+    [Parameter(Mandatory)][ValidateSet('control','candidate')][string]$Build,
+    [switch]$DefaultProfile
+)
+
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     (Get-Process -Name capscr -ErrorAction SilentlyContinue)) {
     throw 'Requires a fresh hosted Windows runner'
 }
+
+. ./.sampler/tests/idle/process-memory.ps1
+$hubState = if ($DefaultProfile) { 'hidden' } else { 'absent' }
+$release = $Build -eq 'candidate' -and !$DefaultProfile
+$expectedBar = if ($release) { 'absent' } else { 'hidden' }
+$mode = if ($DefaultProfile) { 'default' } else { 'free' }
+$label = "$Build-$mode"
 
 Add-Type @'
 using System;
@@ -113,9 +125,10 @@ function Wait-State([string]$Name, [string]$State) {
 }
 
 function Test-Arm([int]$Pass) {
-    $null = Wait-State 'capscr' 'absent'
+    $null = Wait-State 'capscr' $hubState
     $null = Wait-State 'UnifiedSelectorClass' 'absent'
     $null = Wait-State 'RecordingFrameClass' 'absent'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $child = [Diagnostics.Process]::Start($info)
     try {
         if (!$child.WaitForExit(15000) -or $child.ExitCode -ne 0) { throw 'Task handoff failed' }
@@ -124,35 +137,86 @@ function Test-Arm([int]$Pass) {
         $child.Dispose()
     }
     $selector = Wait-State 'UnifiedSelectorClass' 'visible'
-    Write-Output "Pass $Pass selector HWND=$selector"
+    Write-Output "Pass $Pass selector HWND=$selector; launch ms=$($timer.ElapsedMilliseconds)"
     [ArmProbe]::Drag($app.Id, $selector)
+    $timer.Restart()
     $null = Wait-State 'UnifiedSelectorClass' 'absent'
     Write-Output 'Selector destroyed'
     $frame = Wait-State 'RecordingFrameClass' 'visible'
     Write-Output "Frame HWND=$frame"
     $bar = Wait-State 'capscr recording' 'visible'
-    Write-Output "Control bar HWND=$bar"
+    Write-Output "Control bar HWND=$bar; release to both responsive ms=$($timer.ElapsedMilliseconds)"
+    $timer.Restart()
     if ($bar -eq $frame -or ![ArmProbe]::Send($app.Id,$frame,0x100,27)) { throw 'Cannot cancel frame' }
     $null = Wait-State 'RecordingFrameClass' 'absent'
     $null = Wait-State 'capscr recording' 'hidden'
+    Write-Output "Escape to frame absent and bar hidden ms=$($timer.ElapsedMilliseconds)"
     Start-Sleep -Milliseconds 300
     $lines = Get-Content -LiteralPath $trace
-    foreach ($pattern in 'down 80 80','up 440 320','region 80 80 360 240; prior running=*',
+    foreach ($pattern in 'down 80 80','up 440 320','region 80 80 360 240; prior running=false',
                          "created frame $frame",'frame cleared','arm returned') {
         if (!($lines -like $pattern)) { throw "Missing native result: $pattern" }
     }
     if ($lines -contains 'unexpected start') { throw 'Unexpected recording attempt' }
+    if ($Pass -eq 1) {
+        $script:initialBar = $bar
+        $script:initialFrame = $frame
+    } elseif ($frame -eq $initialFrame) {
+        throw 'Expected a new frame after teardown'
+    }
+    if ($Pass -eq 1 -or $release) {
+        if ($lines -notcontains "bar opened $bar") { throw 'No matching native bar open' }
+    } elseif ($bar -ne $initialBar -or ($lines -like 'bar opened *')) {
+        throw 'Expected the original warm bar'
+    }
     Write-Output "Pass $Pass verified and cancelled"
+}
+
+function Measure-PostCancel {
+    # Give both profiles the same 30s grace period plus 15s to settle.
+    Start-Sleep -Seconds 30
+    $null = Wait-State 'capscr recording' $expectedBar
+    Start-Sleep -Seconds 15
+    $check = {
+        if ($app.HasExited) { throw 'App exited during measurement' }
+        foreach ($name in 'capscr','capscr recording','RecordingFrameClass','UnifiedSelectorClass') {
+            $expected = switch ($name) {
+                'capscr' { $hubState }
+                'capscr recording' { $expectedBar }
+                default { 'absent' }
+            }
+            $any = [ArmProbe]::Find($app.Id,$name,$false)
+            $visible = [ArmProbe]::Find($app.Id,$name,$true)
+            if ($visible -ne [IntPtr]::Zero -or
+                ($expected -eq 'absent' -and $any -ne [IntPtr]::Zero) -or
+                ($expected -eq 'hidden' -and ($any -eq [IntPtr]::Zero -or ![ArmProbe]::Send($app.Id,$any,0,0)))) {
+                throw "Unexpected state during $label measurement: $name should be $expected"
+            }
+        }
+    }
+    $report = Measure-IdleMemory -RootId $app.Id -Phase $label -Verify $check
+    foreach ($sample in $report.samples) {
+        if (!($sample.members | Where-Object { $_.id -eq $app.Id -and $_.name -eq 'capscr.exe' })) {
+            throw 'Missing Capscr in process tree'
+        }
+    }
+    $lines = Get-Content -LiteralPath $trace
+    if (($lines -contains 'bar closed') -ne $release -or $lines -contains 'unexpected start') {
+        throw 'Unexpected bar lifecycle or recording attempt'
+    }
+    Write-Output "Post-cancel $label hub=$hubState bar=$expectedBar; awaiting rearm validation"
+    $report | ConvertTo-Json -Depth 9 -Compress
+    $script:totals = $report.summary.total
 }
 
 $profileDir = Join-Path $env:RUNNER_TEMP ("capscr-control-" + [guid]::NewGuid().ToString('N'))
 $cfg = Join-Path $profileDir 'config'
 $trace = Join-Path $profileDir 'arm.trace'
 New-Item -ItemType Directory -Path $cfg | Out-Null
-@('[ui]', 'auto_start = false', 'check_updates_on_launch = false', 'free_memory_when_hidden = true',
+@('[ui]', 'auto_start = false', 'check_updates_on_launch = false', "free_memory_when_hidden = $((!$DefaultProfile).ToString().ToLowerInvariant())",
   'close_behavior = "minimize-to-tray"') | Set-Content -LiteralPath (Join-Path $cfg 'config.toml') -Encoding Ascii
 $info = [Diagnostics.ProcessStartInfo]::new()
-$info.FileName = (Resolve-Path './target/release/capscr.exe').Path
+$info.FileName = (Resolve-Path "$env:RUNNER_TEMP/$Build/capscr.exe").Path
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
 $info.EnvironmentVariables['CAPSCR_HOME'] = $profileDir
@@ -161,12 +225,13 @@ try {
     Start-Sleep -Seconds 5
     $info.Arguments = '--task=gif-save'
     Test-Arm 1
-    Write-Output 'Waiting 30 seconds in the tray'
-    Start-Sleep -Seconds 30
-    $null = Wait-State 'capscr recording' 'hidden'
+    Measure-PostCancel
     Get-Content -LiteralPath $trace
     Move-Item -LiteralPath $trace -Destination (Join-Path $profileDir 'first.trace')
+    $null = Wait-State 'capscr recording' $expectedBar
     Test-Arm 2
+    Write-Output ("Verified {0} private working set={1} private bytes={2}" -f
+        $label, $totals.privateWorkingSet.median, $totals.privateBytes.median)
 } finally {
     if (!$app.HasExited) {
         try {

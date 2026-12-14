@@ -13,11 +13,42 @@ permissions:
 jobs:
   control:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # The reverted tree is only a detached, disposable test fixture. Do not
+      # copy its source to the primary checkout, cache its executable or ship it.
+      - name: Fetch the exact timed-release fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d6efb03cc64fab32e14376566117f97215e00e94
+          path: .candidate
+          persist-credentials: false
+      - name: Require the reviewed source pair and matching build inputs
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD:src) -ne '6e0bd5f7245c3ada767a7b1329152579fd46ad76' -or
+              (git -C .candidate rev-parse HEAD:src) -ne 'a123735c91a09d1ad1be7ccb7cbbd1ac24b0a13f') {
+            throw 'Not the reviewed control and candidate pair'
+          }
+          foreach ($path in 'Cargo.lock','Cargo.toml','frontend','build.rs','icons') {
+            if ((git rev-parse "HEAD:$path") -ne (git -C .candidate rev-parse "HEAD:$path")) {
+              throw "Mismatched input: $path"
+            }
+          }
+      - name: Fetch the shared process-tree sampler
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zeo/termie
+          ref: decacd6b101b10cc1605d022d87da3720d94660c
+          sparse-checkout: tests/idle
+          path: .sampler
+          persist-credentials: false
+      - name: Test memory accounting
+        shell: pwsh
+        run: ./.sampler/tests/idle/test-process-memory.ps1
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
         with:
           toolchain: stable
@@ -32,10 +63,47 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
-      # Trace only in the disposable checkout. Never package or upload this build.
+      # Use the same embedded assets and instrumentation. Share compiled
+      # dependencies but force a fresh link of Capscr for the second build.
       - run: python ci/recording-control/observe.py
       - run: cargo build --release --locked --bin capscr --features devtools
-      - name: Verify native drag, arm, cancel and repeat from tray
+      - name: Isolate the control and prepare the second worktree
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/control","$env:RUNNER_TEMP/candidate" | Out-Null
+          Copy-Item target/release/capscr.exe "$env:RUNNER_TEMP/control/capscr.exe"
+          Copy-Item -Recurse frontend/dist .candidate/frontend/dist
+          cargo clean --release -p capscr
+      - run: python ../ci/recording-control/observe.py
+        working-directory: .candidate
+      - run: cargo build --release --locked --bin capscr --features devtools --target-dir "$env:GITHUB_WORKSPACE/target"
+        working-directory: .candidate
+        shell: pwsh
+      - name: Verify the two test binaries
+        shell: pwsh
+        id: pair
+        run: |
+          Copy-Item target/release/capscr.exe "$env:RUNNER_TEMP/candidate/capscr.exe"
+          $hashes = Get-FileHash "$env:RUNNER_TEMP/control/capscr.exe","$env:RUNNER_TEMP/candidate/capscr.exe"
+          $hashes | Format-List
+          if ($hashes.Count -ne 2 -or $hashes[0].Hash -eq $hashes[1].Hash) { throw 'Expected distinct builds' }
+      - name: Control (free memory) - arm, cancel, measure and rearm
+        if: "!cancelled() && steps.pair.outcome == 'success'"
         shell: pwsh
         timeout-minutes: 3
-        run: ./ci/recording-control/probe.ps1
+        run: ./ci/recording-control/probe.ps1 -Build control
+      - name: Candidate (free memory) - arm, cancel, measure and rearm
+        if: "!cancelled() && steps.pair.outcome == 'success'"
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./ci/recording-control/probe.ps1 -Build candidate
+      - name: Control (default) - arm, cancel, measure and rearm
+        if: "!cancelled() && steps.pair.outcome == 'success'"
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./ci/recording-control/probe.ps1 -Build control -DefaultProfile
+      - name: Candidate (default) - arm, cancel, measure and rearm
+        if: "!cancelled() && steps.pair.outcome == 'success'"
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./ci/recording-control/probe.ps1 -Build candidate -DefaultProfile
