@@ -3,7 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['ci/idle/**', '.github/workflows/idle.yml', 'src/recbar.rs']
+    paths:
+      - 'ci/idle/**'
+      - '.github/workflows/idle.yml'
+      - 'src/recbar.rs'
+      - 'src/commands/hub.rs'
+      - 'frontend/src/captureHistory.ts'
+      - 'frontend/src/firstHubShow.ts'
 
 permissions:
   contents: read
@@ -52,3 +58,15 @@ jobs:
         shell: powershell
         timeout-minutes: 8
         run: ./ci/idle/windows.ps1
+      - name: Measure the same binary with free memory when hidden enabled
+        shell: powershell
+        timeout-minutes: 8
+        run: ./ci/idle/windows.ps1 -FreeMemory
+      - name: Measure an isolated saved library and first thumbnail
+        shell: powershell
+        timeout-minutes: 8
+        run: ./ci/idle/windows.ps1 -WithHistory
+      - name: Repeat the library profile with free memory when hidden enabled
+        shell: powershell
+        timeout-minutes: 8
+        run: ./ci/idle/windows.ps1 -WithHistory -FreeMemory

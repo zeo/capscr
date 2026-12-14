@@ -1,4 +1,6 @@
 # Disposable Windows runner only. Never drive an existing Capscr instance.
+param([switch]$WithHistory, [switch]$FreeMemory)
+
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Requires a fresh hosted Windows runner'
@@ -22,6 +24,30 @@ public static class CapscrProbe {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(
         IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);
+    // Reject a blank client on first show and restore. Never save any pixels.
+    public static bool Painted(uint owner, IntPtr hwnd) {
+        uint pid;
+        Rect size;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid != owner || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetClientRect(hwnd, out size)) return false;
+        IntPtr dc = GetDC(hwnd);
+        if (dc == IntPtr.Zero) return false;
+        try {
+            var colors = new System.Collections.Generic.HashSet<uint>();
+            for (int y = 2; y < 19; y++) {
+                for (int x = 1; x < 32; x++) {
+                    uint pixel = GetPixel(dc, x * size.Right / 32, y * size.Bottom / 20);
+                    if (pixel != uint.MaxValue && colors.Add(pixel) && colors.Count >= 4) return true;
+                }
+            }
+            return false;
+        } finally { ReleaseDC(hwnd, dc); }
+    }
     public static bool Send(uint owner, IntPtr hwnd, uint msg, uint key) {
         uint pid;
         UIntPtr result;
@@ -69,11 +95,30 @@ function Wait-Window([string]$Name, [string]$Expected) {
     throw "$Name failed to reach responsive $Expected state (last: $actual)"
 }
 
+function Wait-Paint([IntPtr]$Handle) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ([CapscrProbe]::Painted($app.Id, $Handle)) { return }
+        Start-Sleep -Milliseconds 50
+    } while ($deadline.Elapsed.TotalSeconds -lt 10 -and !$app.HasExited)
+    throw 'Hub client did not paint'
+}
+
+function Close-ToTray([IntPtr]$Handle) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    if (![CapscrProbe]::Send($app.Id, $Handle, 0x10, 0)) { throw 'Close failed' }
+    $null = Wait-Window 'capscr' $trayState
+    Write-Output "Close to tray (ms; 2000 ms fallback): $($elapsed.ElapsedMilliseconds)"
+    if ($elapsed.ElapsedMilliseconds -ge 2000) { throw 'Cannot confirm hub closed before the fallback' }
+}
+
 function Measure-Phase([string]$PhaseName, [string]$Expected) {
+    if ($FreeMemory) { $PhaseName = "free-$PhaseName" }
+    if ($WithHistory) { $PhaseName = "history-$PhaseName" }
     $check = {
         $hwnd = Find-Window 'capscr'
         if ((Get-State $hwnd) -ne $Expected) { throw "Hub changed state in $PhaseName" }
-        if (![CapscrProbe]::Send($app.Id, $hwnd, 0, 0)) { throw "Hub unresponsive in $PhaseName" }
+        if ($Expected -ne 'absent' -and ![CapscrProbe]::Send($app.Id, $hwnd, 0, 0)) { throw "Hub unresponsive in $PhaseName" }
         if ((Get-State (Find-Window 'capscr recording')) -ne $idleBar) { throw "Bar changed state in $PhaseName" }
     }
     Start-Sleep -Seconds 15
@@ -121,10 +166,60 @@ function Test-RecordingBar([string]$Pass) {
     $null = Wait-Window 'capscr recording' 'hidden'
 }
 
+# A private NTFS fixture. Duplicate pixel data via hard links, not 220 MB of copies.
+# Paths still yield distinct thumbnail keys. Use only on a fresh runner.
+function New-IdleLibrary([string]$ConfigDir) {
+    $project = (Resolve-Path .).Path
+    $history = Join-Path $ConfigDir 'history'
+    $source = Join-Path $ConfigDir 'fixture-sources'
+    New-Item -ItemType Directory -Path $history, $source | Out-Null
+    $images = 'shot-history.png','shot-tasks.png'
+    foreach ($image in $images) {
+        Copy-Item -LiteralPath (Join-Path $project $image) -Destination $source
+    }
+    for ($i = 0; $i -lt 1000; $i++) {
+        $path = Join-Path $history ('fixture-{0:D4}.png' -f $i)
+        New-Item -ItemType HardLink -Path $path -Target (Join-Path $source $images[$i % 2]) | Out-Null
+    }
+    if (@(Get-ChildItem -LiteralPath $history -File -Filter 'fixture-*.png').Count -ne 1000) {
+        throw 'Incomplete isolated history fixture'
+    }
+}
+
+function Get-ThumbnailCount {
+    $count = 0
+    foreach ($base in @($env:LOCALAPPDATA, $env:APPDATA) | Select-Object -Unique) {
+        $path = Join-Path $base 'io.rot.capscr/thumbs'
+        if (Test-Path -LiteralPath $path -PathType Container) {
+            $count += @(Get-ChildItem -LiteralPath $path -File -Filter '*.jpg').Count
+        }
+    }
+    return $count
+}
+
+function Wait-Thumbnail {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($app.HasExited) { throw 'App exited while generating history thumbnails' }
+        if ((Get-ThumbnailCount) -gt $initialThumbs) { return }
+        Start-Sleep -Milliseconds 40
+    } while ($timer.ElapsedMilliseconds -lt 10000)
+    throw 'No generated history thumbnail: cannot verify loaded content'
+}
+
 $profileDir = Join-Path $env:RUNNER_TEMP ("capscr-idle-" + [guid]::NewGuid().ToString('N'))
 $cfg = Join-Path $profileDir 'config'
 New-Item -ItemType Directory -Path $cfg | Out-Null
-@('[ui]', 'auto_start = false', 'check_updates_on_launch = false', 'free_memory_when_hidden = false',
+if ($WithHistory) {
+    # Each launch gets unique paths, and only its new thumbnails count.
+    $initialThumbs = Get-ThumbnailCount
+    New-IdleLibrary $cfg
+    Write-Output 'Profile: 1,000 saved PNG entries, two shared 1929x1401 sample images'
+}
+$trayState = if ($FreeMemory) { 'absent' } else { 'hidden' }
+$free = $FreeMemory.IsPresent.ToString().ToLowerInvariant()
+Write-Output "free_memory_when_hidden=$free; expected tray hub=$trayState"
+@('[ui]', 'auto_start = false', 'check_updates_on_launch = false', "free_memory_when_hidden = $free",
   'close_behavior = "minimize-to-tray"') | Set-Content -LiteralPath (Join-Path $cfg 'config.toml') -Encoding Ascii
 $info = [Diagnostics.ProcessStartInfo]::new()
 $info.FileName = (Resolve-Path './target/release/capscr.exe').Path
@@ -134,18 +229,29 @@ $info.EnvironmentVariables['CAPSCR_HOME'] = $profileDir
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $app = [Diagnostics.Process]::Start($info)
 try {
-    $null = Wait-Window 'capscr' 'hidden'
-    Write-Output "First responsive hidden hub (ms): $($timer.ElapsedMilliseconds)"
+    if (!$FreeMemory) {
+        $null = Wait-Window 'capscr' 'hidden'
+        Write-Output "First responsive hidden hub (ms): $($timer.ElapsedMilliseconds)"
+    }
     Start-Sleep -Seconds 5
     $idleBar = Get-State (Find-Window 'capscr recording')
     if ($idleBar -notin 'absent','hidden') { throw 'Unexpected recording window on startup' }
     Write-Output "Startup bar: $idleBar"
-    Measure-Phase 'startup-tray' 'hidden'
+    Measure-Phase 'startup-tray' $trayState
+    if ($WithHistory) { Write-Output "Thumbnails before show: $((Get-ThumbnailCount) - $initialThumbs)" }
     $timer.Restart()
     Invoke-Jump '--jump=hub'
     $hub = Wait-Window 'capscr' 'visible'
     Write-Output "Responsive hub after first jump (ms): $($timer.ElapsedMilliseconds)"
+    if ($WithHistory) {
+        # File availability is not first paint.
+        Wait-Thumbnail
+        Write-Output "Hub responsive and first thumbnail cached since jump (ms): $($timer.ElapsedMilliseconds)"
+    }
+    Wait-Paint $hub
+    Write-Output "Verified nonblank hub since jump (ms): $($timer.ElapsedMilliseconds)"
     Measure-Phase 'visible' 'visible'
+    if ($WithHistory) { Write-Output "Thumbnails after show: $((Get-ThumbnailCount) - $initialThumbs)" }
     if (![CapscrProbe]::ShowWindowAsync($hub, 6)) { throw 'Minimize failed' }
     $null = Wait-Window 'capscr' 'minimized'
     Measure-Phase 'minimized' 'minimized'
@@ -153,21 +259,24 @@ try {
     if (![CapscrProbe]::ShowWindowAsync($hub, 9)) { throw 'Restore failed' }
     $hub = Wait-Window 'capscr' 'visible'
     Write-Output "Responsive after restore (ms): $($timer.ElapsedMilliseconds)"
+    Wait-Paint $hub
     Measure-Phase 'restored' 'visible'
-    $timer.Restart()
-    if (![CapscrProbe]::Send($app.Id, $hub, 0x10, 0)) { throw 'Close failed' }
-    $null = Wait-Window 'capscr' 'hidden'
-    $closeMs = $timer.ElapsedMilliseconds
-    Write-Output "Close to tray (ms; 2000 ms fallback): $closeMs"
-    Measure-Phase 'closed-to-tray' 'hidden'
+    Close-ToTray $hub
+    Measure-Phase 'closed-to-tray' $trayState
     $timer.Restart()
     Invoke-Jump '--jump=hub'
-    $null = Wait-Window 'capscr' 'visible'
+    $hub = Wait-Window 'capscr' 'visible'
     Write-Output "Responsive hub after reopen (ms): $($timer.ElapsedMilliseconds)"
+    Wait-Paint $hub
+    Write-Output "Verified nonblank hub after reopen (ms): $($timer.ElapsedMilliseconds)"
     Measure-Phase 'reopened' 'visible'
-    Test-RecordingBar 'first'
-    Test-RecordingBar 'repeat'
-    if ($closeMs -ge 2000) { throw 'Cannot confirm hub closed before the fallback' }
+    if (!$WithHistory) {
+        Test-RecordingBar 'first'
+        Test-RecordingBar 'repeat'
+        $idleBar = 'hidden'
+        Close-ToTray $hub
+        Measure-Phase 'post-arm-tray' $trayState
+    }
 } finally {
     if (!$app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) }
     $app.Dispose()
