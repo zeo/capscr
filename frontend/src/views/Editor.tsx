@@ -40,7 +40,6 @@ import {
   restyleOp,
   styleOf,
   TEXT_LINE_HEIGHT,
-  type BlurOp,
   type Handle,
   type Op,
   type Point,
@@ -49,6 +48,7 @@ import {
   type TextOp,
 } from "./editorShapes";
 import * as hist from "./editorHistory";
+import { applyBlur } from "./editorPixelate";
 
 type Tool = "select" | Op["kind"] | "crop";
 
@@ -826,53 +826,6 @@ export function Editor() {
     ctx.shadowBlur = 4;
     ctx.strokeRect(x, y, w, h);
     ctx.restore();
-  }
-
-  function applyBlur(ctx: CanvasRenderingContext2D, op: BlurOp) {
-    // clip to the canvas so getImageData never reads outside; reads
-    // outside return transparent black and corrupt the average at edges
-    const { x, y, w, h } = clipBox({ ...op.origin, ...op.size }, ctx.canvas.width, ctx.canvas.height);
-    if (w <= 0 || h <= 0) return;
-
-    // a pixelate mosaic is faster and more privacy-safe than a true blur.
-    // single read-modify-write: per-cell getImageData calls stall for
-    // tens of thousands of round trips on fullscreen regions
-    const cell = Math.max(4, op.radius);
-    const src = ctx.getImageData(x, y, w, h);
-    const data = src.data;
-    const out = ctx.createImageData(w, h);
-    const dst = out.data;
-    for (let cy = 0; cy < h; cy += cell) {
-      const y1 = Math.min(cy + cell, h);
-      for (let cx = 0; cx < w; cx += cell) {
-        const x1 = Math.min(cx + cell, w);
-        let r = 0, g = 0, b = 0, a = 0, n = 0;
-        for (let py = cy; py < y1; py++) {
-          for (let px = cx; px < x1; px++) {
-            const i = (py * w + px) * 4;
-            r += data[i];
-            g += data[i + 1];
-            b += data[i + 2];
-            a += data[i + 3];
-            n++;
-          }
-        }
-        r = (r / n) | 0;
-        g = (g / n) | 0;
-        b = (b / n) | 0;
-        a = (a / n) | 0;
-        for (let py = cy; py < y1; py++) {
-          for (let px = cx; px < x1; px++) {
-            const i = (py * w + px) * 4;
-            dst[i] = r;
-            dst[i + 1] = g;
-            dst[i + 2] = b;
-            dst[i + 3] = a;
-          }
-        }
-      }
-    }
-    ctx.putImageData(out, x, y);
   }
 
   function drawSelection(ctx: CanvasRenderingContext2D, op: Op, s: number) {
