@@ -149,7 +149,7 @@ mod annotate_stage_tests {
 fn save_staged_annotation(
     app: &AppHandle,
     state: &AppState,
-    bytes: Vec<u8>,
+    bytes: &[u8],
     staged: &std::path::Path,
 ) -> Result<String, String> {
     if bytes.is_empty() {
@@ -176,7 +176,7 @@ fn save_staged_annotation(
         uuid::Uuid::new_v4().as_simple()
     ));
     let encode_result: Result<(u32, u32), String> = (|| {
-        let img = image::load_from_memory(&bytes)
+        let img = image::load_from_memory(bytes)
             .map_err(|e| e.to_string())?
             .into_rgba8();
         crate::clipboard::save_image(&img, &tmp, config.output.format, config.output.quality)
@@ -228,11 +228,18 @@ pub fn cleanup_annotate_stage() {
 
 const EDITOR_TARGET_HEADER: &str = "x-capscr-target";
 
-// the editor sends its Uint8Array as the call's raw body
+fn missing_editor_body() -> String {
+    "expected the image bytes as the request body".to_string()
+}
+
+// Synchronous edits can read the original Uint8Array until the call returns.
+fn editor_image_body(call: &CommandCall) -> Result<&[u8], String> {
+    call.body.as_deref().ok_or_else(missing_editor_body)
+}
+
+// Upload still needs an owned copy for the blocking task.
 fn editor_image_bytes(call: &CommandCall) -> Result<Vec<u8>, String> {
-    call.body
-        .clone()
-        .ok_or_else(|| "expected the image bytes as the request body".to_string())
+    call.body.clone().ok_or_else(missing_editor_body)
 }
 
 // header values are ascii-only, so the editor percent-encodes the path with
@@ -285,11 +292,16 @@ mod editor_ipc_tests {
             body: Some(vec![137, 80, 78, 71]),
             ..CommandCall::default()
         };
-        assert_eq!(editor_image_bytes(&raw).unwrap(), vec![137, 80, 78, 71]);
+        let body = editor_image_body(&raw).unwrap();
+        assert_eq!(body.as_ptr(), raw.body.as_ref().unwrap().as_ptr());
+        let owned = editor_image_bytes(&raw).unwrap();
+        assert_eq!(owned, body);
+        assert_ne!(owned.as_ptr(), body.as_ptr());
         let json = CommandCall {
             payload: "[137,80,78,71]".to_string(),
             ..CommandCall::default()
         };
+        assert!(editor_image_body(&json).is_err());
         assert!(editor_image_bytes(&json).is_err());
     }
 }
@@ -300,7 +312,7 @@ pub fn save_edited_image(
     state: &AppState,
 ) -> Result<String, String> {
     let target_path = editor_target_path(call)?;
-    let bytes = editor_image_bytes(call)?;
+    let bytes = editor_image_body(call)?;
     let buf = PathBuf::from(&target_path);
     // staged pre-save annotations live under the app cache; saving one mints
     // the real capture in the output dir instead of overwriting the stage.
@@ -345,7 +357,7 @@ pub fn save_edited_image(
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        std::io::Write::write_all(&mut file, &bytes)?;
+        std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()
     })();
     if let Err(e) = write_result {
@@ -357,7 +369,7 @@ pub fn save_edited_image(
         return Err(format!("rename failed: {e}"));
     }
     // surface the edit to the History tab so its tile picks up the new mtime
-    let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
+    let size = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()
         .and_then(|reader| reader.into_dimensions().ok());
@@ -366,8 +378,8 @@ pub fn save_edited_image(
 }
 
 pub fn copy_edited_image_to_clipboard(call: &CommandCall) -> Result<(), String> {
-    let bytes = editor_image_bytes(call)?;
-    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    let bytes = editor_image_body(call)?;
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
     let rgba = img.into_rgba8();
     let mut cb = ClipboardManager::new().map_err(|e| e.to_string())?;
     cb.copy_image(&rgba).map_err(|e| e.to_string())
