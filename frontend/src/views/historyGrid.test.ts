@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeColumnCount,
   computeGridWindow,
+  createTileDateFormatter,
   gridWindowEquals,
   TILE_GAP,
   TILE_MIN_WIDTH,
@@ -24,6 +25,21 @@ function expectExactHeightIdentity(
     6,
   );
 }
+
+describe("history tile dates", () => {
+  it("keeps local dates and invalid file times consistent across tiles", () => {
+    const format = createTileDateFormatter();
+    for (const unix of [0, 1704067199999, 1704067200000, 1730613600000, 9e15]) {
+      expect(format(unix)).toBe(new Date(unix).toLocaleString(undefined, {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }));
+    }
+  });
+});
 
 describe("computeColumnCount", () => {
   it("matches css repeat(auto-fill, minmax(180px, 1fr)) with 1px gap", () => {

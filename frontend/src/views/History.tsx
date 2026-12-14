@@ -33,6 +33,7 @@ import { hdrSupported } from "../hdrSupport";
 import { TrimModal } from "../components/TrimModal";
 import {
   computeGridWindow,
+  createTileDateFormatter,
   DEFAULT_OVERSCAN_ROWS,
   gridWindowEquals,
   TILE_GAP,
@@ -304,17 +305,12 @@ function formatBytes(b: number): string {
   return `${(b / 1024 / 1024).toFixed(2)} MB`;
 }
 
-function formatDate(unix: number): string {
-  return new Date(unix).toLocaleString(undefined, {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 export function History({ entries, loading, failed, refetch }: CaptureHistory) {
+  const formatDate = createTileDateFormatter();
+  const renderDate = (unix: number) => {
+    const date = formatDate(unix);
+    return <span class="date" title={date}>{date}</span>;
+  };
   const hints = createHistoryHints(() => !loading() && !failed() && entries()?.length === 0);
   // track which path is in the "confirm delete" state. Second click on the
   // trash icon within 4s commits; otherwise the prompt resets.
@@ -597,7 +593,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
                     <div class="stats">
                       <span>{formatBytes(e.size_bytes)}</span>
                       <span>·</span>
-                      <span class="date" title={formatDate(e.modified_unix)}>{formatDate(e.modified_unix)}</span>
+                      {renderDate(e.modified_unix)}
                       <Show when={e.has_hdr}>
                         <span>·</span>
                         <span

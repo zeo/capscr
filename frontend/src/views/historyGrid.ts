@@ -4,6 +4,22 @@ export const DEFAULT_OVERSCAN_ROWS = 3;
 export const TILE_ASPECT_RATIO = 16 / 10;
 export const TILE_META_FALLBACK_HEIGHT = 51;
 
+// one locale lookup per history view, not two per tile while scrolling
+export function createTileDateFormatter() {
+  const formatter = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return (unix: number) => {
+    const date = new Date(unix);
+    // format() throws on out-of-range file times; toLocaleString did not
+    return Number.isNaN(date.getTime()) ? date.toString() : formatter.format(date);
+  };
+}
+
 export interface GridWindowInput {
   itemCount: number;
   containerWidth: number;
