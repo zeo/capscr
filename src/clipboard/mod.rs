@@ -398,7 +398,6 @@ pub fn save_image<P: AsRef<Path>>(
     quality: u8,
 ) -> Result<()> {
     use image::codecs::jpeg::JpegEncoder;
-    use image::ImageEncoder;
     use std::fs::OpenOptions;
     use std::io::BufWriter;
 
@@ -410,24 +409,16 @@ pub fn save_image<P: AsRef<Path>>(
             image.save(path)?;
         }
         crate::config::ImageFormat::Jpeg => {
-            use image::buffer::ConvertBuffer;
             let quality = quality.min(100);
-            // convert RGBA->RGB directly (JPEG has no alpha) instead of cloning
-            // into a DynamicImage first — one allocation instead of two.
-            let rgb_image: image::RgbImage = image.convert();
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(path)?;
             let writer = BufWriter::new(file);
-            let encoder = JpegEncoder::new_with_quality(writer, quality);
-            encoder.write_image(
-                &rgb_image,
-                rgb_image.width(),
-                rgb_image.height(),
-                image::ExtendedColorType::Rgb8,
-            )?;
+            // The encoder reads RGB from each RGBA block, ignoring alpha.
+            // Avoid staging a second full-frame buffer (24.9 MB at 4K).
+            JpegEncoder::new_with_quality(writer, quality).encode_image(image)?;
         }
         crate::config::ImageFormat::Gif => {
             image.save(path)?;
@@ -515,6 +506,29 @@ fn should_emit(title: &str, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_matches_the_rgb_encoder_for_transparent_pixels_and_partial_blocks() {
+        use crate::config::ImageFormat;
+        use image::buffer::ConvertBuffer;
+        use image::codecs::jpeg::JpegEncoder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.jpg");
+        let image = RgbaImage::from_fn(19, 13, |x, y| {
+            let alpha = [0, 64, 128, 255][(x % 4) as usize];
+            image::Rgba([(x * 41) as u8, (y * 83) as u8, (x * y) as u8, alpha])
+        });
+        let rgb: image::RgbImage = image.convert();
+        for quality in [0u8, 73, 100, 255] {
+            let mut reference = Vec::new();
+            JpegEncoder::new_with_quality(&mut reference, quality.min(100))
+                .encode_image(&rgb)
+                .unwrap();
+            save_image(&image, &path, ImageFormat::Jpeg, quality).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), reference);
+        }
+    }
 
     #[test]
     fn staged_annotation_matches_the_normal_encoder_despite_tmp_suffix() {
