@@ -533,27 +533,36 @@ fn stacking_order() -> Result<Vec<String>> {
 // plus a full-monitor native-resolution grab per frame
 pub struct KwinRegionGrabber {
     conn: zbus::blocking::Connection,
+    // Only the dimensions of the last verified tightly packed reply.
+    packed: Option<(u32, u32)>,
 }
 
 impl KwinRegionGrabber {
     pub fn new() -> Result<Self> {
         Ok(Self {
             conn: zbus::blocking::Connection::session()?,
+            packed: None,
         })
     }
 
     pub fn grab(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         width: u32,
         height: u32,
         include_cursor: bool,
     ) -> Result<RgbaImage> {
+        let previous = self.packed.take();
         if width == 0 || height == 0 {
             return Err(anyhow!("refusing to capture a zero-sized area"));
         }
-        capture_request_on(&self.conn, |conn, output| {
+        let hint = if previous == Some((width, height)) {
+            packed_len(width, height)
+        } else {
+            0
+        };
+        let (image, packed) = capture_request_on(&self.conn, hint, |conn, output| {
             let mut options: HashMap<&str, Value> = HashMap::new();
             options.insert("include-cursor", Value::from(include_cursor));
             options.insert("native-resolution", Value::from(false));
@@ -565,7 +574,13 @@ impl KwinRegionGrabber {
                 "CaptureArea",
                 &(x, y, width, height, options, output),
             )?)
-        })
+        })?;
+        // Never assume a native-resolution, padded or overlong reply
+        // matches a future logical recording request.
+        if packed && image.dimensions() == (width, height) {
+            self.packed = Some((width, height));
+        }
+        Ok(image)
     }
 }
 
@@ -573,22 +588,60 @@ fn capture_request(
     call: impl FnOnce(&zbus::blocking::Connection, Fd<'_>) -> Result<zbus::Message>,
 ) -> Result<RgbaImage> {
     let conn = zbus::blocking::Connection::session()?;
-    capture_request_on(&conn, call)
+    capture_request_on(&conn, 0, call).map(|(image, _)| image)
+}
+
+// A stable packed region close to a power of two can leave nearly
+// half a frame in intermediate allocations during geometric growth.
+// Limit speculative reservation to large, bounded payloads.
+fn packed_len(w: u32, h: u32) -> usize {
+    let n = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if (512 * 1024..64 * 1024 * 1024).contains(&n)
+        && !n.is_power_of_two()
+        && n > n.next_power_of_two() / 4 * 3
+    {
+        n
+    } else {
+        0
+    }
+}
+
+fn read_pixels(mut reader: impl Read, hint: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if hint != 0 {
+        // Don't allocate a full frame for denied calls or short replies.
+        const PROBE: u64 = 128 * 1024;
+        if reader.by_ref().take(PROBE).read_to_end(&mut buf)? < PROBE as usize {
+            return Ok(buf);
+        }
+        // Jump directly to the original growth boundary. This leaves
+        // some space for a changed stride without extra intermediate
+        // allocations. Always drain the entire reply, even if larger.
+        let target = hint.next_power_of_two();
+        let _ = buf.try_reserve_exact(target.saturating_sub(buf.len()));
+    }
+    reader.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn capture_request_on(
     conn: &zbus::blocking::Connection,
+    hint: usize,
     call: impl FnOnce(&zbus::blocking::Connection, Fd<'_>) -> Result<zbus::Message>,
-) -> Result<RgbaImage> {
+) -> Result<(RgbaImage, bool)> {
     let (mut reader, writer) = std::io::pipe()?;
 
     // kwin blocks on the pipe write once its buffer fills (images are MBs, the
     // pipe buffer is 64k), so the dbus reply won't land until someone drains it.
     // read on a side thread while the blocking call is in flight.
-    let reader_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map(|_| buf)
-    });
+    let reader_thread = if hint == 0 {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).map(|_| buf)
+        })
+    } else {
+        std::thread::spawn(move || read_pixels(reader, hint))
+    };
 
     let reply = call(conn, Fd::from(writer.as_fd()))?;
     // drop our write end so the reader sees EOF once kwin closes its copy
@@ -603,7 +656,9 @@ fn capture_request_on(
     let buf = reader_thread
         .join()
         .map_err(|_| anyhow!("ScreenShot2 reader thread panicked"))??;
-    decode(buf, w, h, stride, format)
+    let packed = w.checked_mul(4) == Some(stride)
+        && (stride as usize).checked_mul(h as usize) == Some(buf.len());
+    Ok((decode(buf, w, h, stride, format)?, packed))
 }
 
 // the buffers kwin writes are native-endian QImage rows. the ARGB32/RGB32
@@ -657,6 +712,54 @@ fn decode(mut buf: Vec<u8>, w: u32, h: u32, stride: u32, format: u32) -> Result<
 #[cfg(test)]
 mod tests {
     use super::decode;
+
+    #[test]
+    fn recording_capacity_hint_is_bounded_and_never_truncates() {
+        use super::{packed_len, read_pixels};
+        assert_eq!(packed_len(3840, 2160), 3840 * 2160 * 4);
+        assert_eq!(packed_len(1920, 1080), 1920 * 1080 * 4);
+        assert_eq!(packed_len(3440, 1440), 0);
+        assert_eq!(packed_len(1024, 1024), 0);
+        assert_eq!(packed_len(u32::MAX, u32::MAX), 0);
+        assert_eq!(packed_len(128, 128), 0);
+        let hint = packed_len(640, 384);
+        for n in [
+            0,
+            1,
+            16_383,
+            16_384,
+            16_385,
+            131072,
+            131073,
+            hint - 1,
+            hint,
+            hint + 1,
+            hint + 64_000,
+        ] {
+            let bytes = vec![42; n];
+            let out = read_pixels(&bytes[..], hint).unwrap();
+            assert_eq!(out, bytes);
+            if n == 0 {
+                assert!(out.capacity() < hint);
+            }
+        }
+    }
+
+    #[test]
+    fn recording_read_preserves_late_failures() {
+        use std::io::{self, Read};
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        for n in [0, 1, 16_384, 32_768, 139_412, 550_024, 657_123] {
+            let reader = io::repeat(3).take(n).chain(Broken);
+            let error = super::read_pixels(reader, 550_024).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
 
     #[test]
     fn decodes_padded_argb32_rows() {
