@@ -288,7 +288,7 @@ fn compose_frozen_region(rect: Rectangle, surfaces: &[SelectorSurface]) -> Optio
         {
             return crate::capture::over_empty_canvas(piece).ok();
         }
-        image::imageops::overlay(
+        crate::capture::overlay_region(
             captured.get_or_insert_with(|| RgbaImage::new(target_width, target_height)),
             &piece,
             destination_x,

@@ -158,7 +158,7 @@ pub(crate) fn compose_region(
         {
             return over_empty_canvas(piece);
         }
-        image::imageops::overlay(
+        overlay_region(
             captured.get_or_insert_with(canvas),
             &piece,
             destination_x,
@@ -166,6 +166,36 @@ pub(crate) fn compose_region(
         );
     }
     Ok(captured.unwrap_or_else(canvas))
+}
+
+// Opaque pixels replace the destination, even where outputs overlap.
+// Delegate clipping and nonopaque sources to image's blend math.
+#[cfg(target_os = "linux")]
+pub(crate) fn overlay_region(canvas: &mut RgbaImage, piece: &RgbaImage, x: i64, y: i64) {
+    let (Ok(left), Ok(top)) = (u32::try_from(x), u32::try_from(y)) else {
+        return image::imageops::overlay(canvas, piece, x, y);
+    };
+    let (width, height) = piece.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
+    let pixels = &piece.as_raw()[..width as usize * height as usize * 4];
+    let (blocks, tail) = pixels.as_chunks::<4>().0.as_chunks::<16>();
+    if width > canvas.width().saturating_sub(left)
+        || height > canvas.height().saturating_sub(top)
+        || blocks
+            .iter()
+            .any(|b| b.iter().fold(255, |a, p| a & p[3]) != 255)
+        || tail.iter().any(|p| p[3] != 255)
+    {
+        return image::imageops::overlay(canvas, piece, x, y);
+    }
+    let stride = canvas.width() as usize * 4;
+    let start = top as usize * stride + left as usize * 4;
+    for (i, row) in pixels.chunks_exact(width as usize * 4).enumerate() {
+        let offset = start + i * stride;
+        canvas.as_mut()[offset..offset + row.len()].copy_from_slice(row);
+    }
 }
 
 // Match overlay onto a fresh transparent canvas, including transparent
@@ -1344,6 +1374,31 @@ mod tests {
                 }
                 assert_eq!(result.as_raw().len(), 7 * 5 * 4);
                 assert_eq!(result.as_raw().capacity(), 7 * 5 * 4);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stitched_pieces_match_overlay_even_on_overlap_and_clipping() {
+        let background = RgbaImage::from_fn(51, 15, |x, y| {
+            image::Rgba([y as u8, 201, 88, (x * 5) as u8])
+        });
+        for alpha in [255, 0, 127] {
+            let frame = RgbaImage::from_fn(35, 9, |x, y| {
+                let a = if (x == 34 && y == 8) || (x == 2 && alpha == 0) {
+                    alpha
+                } else {
+                    255
+                };
+                image::Rgba([x as u8, y as u8, 99, a])
+            });
+            for (x, y) in [(0, 0), (16, 6), (19, 10), (-5, -4), (51, 0)] {
+                let mut expected = background.clone();
+                let mut actual = background.clone();
+                image::imageops::overlay(&mut expected, &frame, x, y);
+                overlay_region(&mut actual, &frame, x, y);
+                assert_eq!(actual, expected);
             }
         }
     }
