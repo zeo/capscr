@@ -453,7 +453,7 @@ impl ImageUploader {
     }
 
     pub fn upload(&self, image: &RgbaImage, service: &UploadService) -> Result<UploadResult> {
-        let png_data = UploadData::Bytes(self.encode_png(image)?);
+        let png_data = Self::encode_png(image, MAX_UPLOAD_SIZE)?;
         self.upload_raw(png_data, "image/png", "screenshot.png", service)
     }
 
@@ -509,10 +509,44 @@ impl ImageUploader {
         Err(last_err.unwrap_or_else(|| anyhow!("upload failed after retries")))
     }
 
-    fn encode_png(&self, image: &RgbaImage) -> Result<Vec<u8>> {
-        let mut buffer = Cursor::new(Vec::new());
-        image.write_to(&mut buffer, image::ImageFormat::Png)?;
-        Ok(buffer.into_inner())
+    fn encode_png(image: &RgbaImage, limit: usize) -> Result<UploadData> {
+        use std::io::{self, Write};
+
+        // Keep the normal PNG compressor, including its fallback to stored
+        // data. Once the encoded image can't fit, count the remaining writes
+        // (including the trailer) without copying a doomed IDAT into a Vec.
+        struct PngSink {
+            bytes: Cursor<Vec<u8>>,
+            total: u64,
+            limit: u64,
+        }
+        impl Write for PngSink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let next = self
+                    .total
+                    .checked_add(data.len() as u64)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                if next <= self.limit {
+                    self.bytes.write_all(data)?;
+                }
+                self.total = next;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.bytes.flush()
+            }
+        }
+        let mut sink = PngSink {
+            bytes: Cursor::new(Vec::new()),
+            total: 0,
+            limit: limit as u64,
+        };
+        image.write_with_encoder(image::codecs::png::PngEncoder::new(&mut sink))?;
+        Ok(if sink.total > sink.limit {
+            UploadData::TooLarge(sink.total)
+        } else {
+            UploadData::Bytes(sink.bytes.into_inner())
+        })
     }
 
     fn upload_imgur(
@@ -2213,6 +2247,63 @@ mod tests {
             assert_eq!(sent.as_ptr(), storage);
             assert_eq!(sent, payload);
             assert_eq!(hash, hex::encode(Sha256::digest(payload)));
+        }
+    }
+
+    #[test]
+    fn png_limit_counts_the_complete_file_and_accepts_an_exact_fit() {
+        let mut seed = 123u32;
+        let frame = RgbaImage::from_fn(171, 93, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgba(seed.to_le_bytes())
+        });
+        let mut reference = Cursor::new(Vec::new());
+        frame
+            .write_to(&mut reference, image::ImageFormat::Png)
+            .unwrap();
+        let expected = reference.into_inner();
+        let size = expected.len();
+        for limit in [
+            0,
+            1,
+            8,
+            33,
+            size / 2,
+            size - 17,
+            size - 16,
+            size - 12,
+            size - 4,
+            size - 1,
+            size,
+            size + 1,
+        ] {
+            match ImageUploader::encode_png(&frame, limit).unwrap() {
+                UploadData::TooLarge(count) => {
+                    assert!(limit < size);
+                    assert_eq!(count, size as u64);
+                }
+                UploadData::Bytes(bytes) => {
+                    assert!(limit >= size);
+                    assert_eq!(bytes, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn png_limit_preserves_errors_and_ignores_trailing_storage() {
+        for (w, h) in [(0, 1), (1, 0), (1, 1), (17, 11)] {
+            let frame = RgbaImage::from_raw(w, h, vec![17; (w * h * 4 + 8) as usize]).unwrap();
+            let mut reference = Cursor::new(Vec::new());
+            let old = frame.write_to(&mut reference, image::ImageFormat::Png);
+            let new = ImageUploader::encode_png(&frame, MAX_UPLOAD_SIZE)
+                .and_then(UploadData::into_checked);
+            match old {
+                Ok(()) => assert_eq!(new.unwrap(), reference.into_inner()),
+                Err(e) => assert_eq!(new.unwrap_err().to_string(), e.to_string()),
+            }
         }
     }
 
