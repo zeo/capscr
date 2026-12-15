@@ -290,6 +290,16 @@ export function Editor() {
       await img.decode();
     } catch (e) {
       if (isCurrent()) {
+        if (frame !== 0 && !loaded() && canvasRef.isConnected && canvasRef.parentElement?.hidden) {
+          // A failed replacement leaves no image to display or undo.
+          cancelAnimationFrame(frame);
+          frame = 0;
+          try {
+            canvasRef.width = 0;
+          } catch {
+            // Reclaiming the hidden bitmap must not change the load error.
+          }
+        }
         setStatus({ tone: "err", msg: `image load failed: ${e}` });
       }
       return;
