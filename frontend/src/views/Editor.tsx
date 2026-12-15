@@ -359,13 +359,15 @@ export function Editor() {
     const snap = snapshot();
     if (!snap) return;
     const editing = textEdit()?.index ?? null;
+    const selection = editing === null ? selectedOp() : null;
     const scene = {
       base: snap.base,
       ops: ops().filter((_, i) => i !== editing),
       draft: draft(),
-      selection: editing === null ? selectedOp() : null,
+      selection,
       size: size(),
-      scale: scale(),
+      // Zoom is CSS-only for the bitmap; only selection handles use this scale.
+      scale: selection ? scale() : 1,
     };
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
