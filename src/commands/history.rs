@@ -320,7 +320,7 @@ async fn await_thumbnail(
     }
 }
 
-// Match image::imageops::thumbnail's rounded RGB averages on RGB8 and RGBA8.
+// Match image::imageops::thumbnail's rounded RGB averages for 8-bit images.
 // Keep both f32 endpoints per block: the right edge need not be exactly
 // the next left edge. Defer empty (interpolated) or huge boxes to image.
 fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel<Subpixel = u8> + 'static>(
@@ -329,7 +329,7 @@ fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel<Subpixel = u8> + 'sta
     height: u32,
 ) -> Option<image::RgbImage> {
     let (w, h) = frame.dimensions();
-    if CHANNELS < 3 || CHANNELS != usize::from(P::CHANNEL_COUNT) {
+    if CHANNELS == 0 || CHANNELS != usize::from(P::CHANNEL_COUNT) {
         return None;
     }
     if width == 0 || height == 0 || width > w || height > h {
@@ -363,12 +363,17 @@ fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel<Subpixel = u8> + 'sta
                 let base = src_y * w as usize;
                 for pixel in &pixels[base + col.start..base + col.end] {
                     sum[0] += u32::from(pixel[0]);
-                    sum[1] += u32::from(pixel[1]);
-                    sum[2] += u32::from(pixel[2]);
+                    if CHANNELS >= 3 {
+                        sum[1] += u32::from(pixel[1]);
+                        sum[2] += u32::from(pixel[2]);
+                    }
                 }
             }
             // 1080p and 4K give 4x4 and 8x8 boxes respectively.
-            out.0 = if CHANNELS == 4 && count.is_power_of_two() {
+            out.0 = if CHANNELS <= 2 {
+                // Both L and LA become three copies of the rounded luminance.
+                [(sum[0] / count) as u8; 3]
+            } else if CHANNELS == 4 && count.is_power_of_two() {
                 let shift = count.trailing_zeros();
                 sum.map(|v| (v >> shift) as u8)
             } else {
@@ -388,7 +393,14 @@ fn thumbnail_pixels(frame: image::DynamicImage) -> image::RgbImage {
     // extreme heights where adjacent row indices are no longer exact in f32.
     let same = (frame.width(), frame.height()) == (width, height)
         && height <= 1 << f32::MANTISSA_DIGITS;
-    if same && frame.as_rgb8().is_some() {
+    if same
+        && matches!(
+            frame,
+            image::DynamicImage::ImageRgb8(_)
+                | image::DynamicImage::ImageLuma8(_)
+                | image::DynamicImage::ImageLumaA8(_)
+        )
+    {
         return frame.into_rgb8();
     }
     if !same {
@@ -398,6 +410,12 @@ fn thumbnail_pixels(frame: image::DynamicImage) -> image::RgbImage {
             image::DynamicImage::ImageRgb8(rgb) => thumbnail_packed::<3, _>(rgb, width, height),
             // For a tiny strip, keep the old sampler if its RGBA result
             // would take less space than the column ranges.
+            image::DynamicImage::ImageLuma8(gray) if height >= 4 => {
+                thumbnail_packed::<1, _>(gray, width, height)
+            }
+            image::DynamicImage::ImageLumaA8(gray) if height >= 4 => {
+                thumbnail_packed::<2, _>(gray, width, height)
+            }
             image::DynamicImage::ImageRgba8(rgba) if height >= 4 => {
                 thumbnail_packed::<4, _>(rgba, width, height)
             }
@@ -640,6 +658,29 @@ mod thumbnail_request_tests {
             let actual = thumbnail_pixels(frame);
             assert_eq!(actual.color_space(), expected.color_space());
             assert_eq!(actual, thumbnail_pixels(expected));
+        }
+    }
+
+    #[test]
+    fn grayscale_thumbnails_match_rgba_with_or_without_alpha() {
+        for (width, height) in [(1, 7), (479, 1), (480, 37), (481, 3), (483, 37), (1365, 767)] {
+            let shade = |x: u32, y: u32| (x ^ (y * 17)) as u8;
+            let gray = image::GrayImage::from_fn(width, height, |x, y| image::Luma([shade(x, y)]));
+            let alpha = image::GrayAlphaImage::from_fn(width, height, |x, y| {
+                image::LumaA([shade(x, y), [0, 1, 127, 255][(x % 4) as usize]])
+            });
+            for mut frame in [
+                image::DynamicImage::ImageLuma8(gray),
+                image::DynamicImage::ImageLumaA8(alpha),
+            ] {
+                frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+                let rgba = frame.to_rgba8();
+                let actual = thumbnail_pixels(frame);
+                let reference = image::imageops::thumbnail(&rgba, actual.width(), actual.height());
+                let expected = image::DynamicImage::ImageRgba8(reference).into_rgb8();
+                assert_eq!(actual.color_space(), expected.color_space());
+                assert_eq!(actual, expected);
+            }
         }
     }
 
