@@ -50,6 +50,11 @@ jobs:
           package-manager-cache: false
       - run: npm ci
         working-directory: frontend
+      - name: Install a clean-profile reopen marker in this disposable checkout only
+        shell: powershell
+        run: |
+          Copy-Item ci/idle/reopen.ts frontend/src/idleReopen.ts
+          Add-Content frontend/src/main.tsx -Encoding utf8 -Value 'import "./idleReopen";'
       - run: npm run build
         working-directory: frontend
       # devtools enables the isolated CAPSCR_HOME profile; never ship this build.

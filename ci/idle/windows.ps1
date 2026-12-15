@@ -21,7 +21,6 @@ public static class CapscrProbe {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(
         IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
@@ -99,7 +98,11 @@ public static class CapscrProbe {
 
 function Find-Window([string]$Name) {
     if ($app.HasExited) { throw "Capscr exited: $($app.ExitCode)" }
-    [CapscrProbe]::Find($app.Id, $Name, $Name.EndsWith('Class'))
+    $handle = [CapscrProbe]::Find($app.Id, $Name, $Name.EndsWith('Class'))
+    if ($handle -eq [IntPtr]::Zero -and $Name -eq 'capscr' -and !$WithHistory -and !$FreeMemory) {
+        $handle = [CapscrProbe]::Find($app.Id, 'capscr idle history layout', $false)
+    }
+    return $handle
 }
 
 function Get-State([IntPtr]$Handle) {
@@ -193,23 +196,13 @@ function Initialize-ArmInput {
     Add-Type -TypeDefinition $source.Value
 }
 
-function Test-RecordingBar([string]$Pass, [switch]$Routed) {
+function Test-RecordingBar([string]$Pass) {
     # Use the real selector on the runner desktop. Arm only, never begin a recording.
     Invoke-Jump '--task=gif-save'
     $selector = Wait-Window 'UnifiedSelectorClass' 'visible'
-    if ($Routed) {
-        [ArmProbe]::Drag($app.Id, $selector)
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $null = Wait-Window 'UnifiedSelectorClass' 'absent'
-    } else {
-        if (![CapscrProbe]::SetCursorPos(80, 80) -or ![CapscrProbe]::Send($app.Id, $selector, 0x201, 0)) {
-            throw 'Could not begin region selection'
-        }
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        if (![CapscrProbe]::SetCursorPos(440, 320) -or ![CapscrProbe]::Send($app.Id, $selector, 0x202, 0)) {
-            throw 'Could not finish region selection'
-        }
-    }
+    [ArmProbe]::Drag($app.Id, $selector)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $null = Wait-Window 'UnifiedSelectorClass' 'absent'
     $frame = Wait-Window 'RecordingFrameClass' 'visible'
     $bar = Wait-Window 'capscr recording' 'visible'
     if ($frame -eq $bar) { throw 'Expected distinct recording frame and control bar' }
@@ -315,6 +308,7 @@ try {
     Write-Output "Responsive after restore (ms): $($timer.ElapsedMilliseconds)"
     Wait-Paint $hub 'restore'
     Measure-Phase 'restored' 'visible'
+    $priorHub = $hub
     Close-ToTray $hub
     Measure-Phase 'closed-to-tray' $trayState
     $timer.Restart()
@@ -324,6 +318,15 @@ try {
     Wait-Paint $hub 'reopen'
     Measure-Phase 'reopened' 'visible'
     if (!$WithHistory) {
+        if (!$FreeMemory) {
+            $marker = [CapscrProbe]::Find($app.Id, 'capscr idle history layout', $false)
+            if ($marker -ne [IntPtr]::Zero -and $marker -eq $hub -and $hub -eq $priorHub) {
+                Write-Output 'Reopen: same hub reported two page frames and visible search + empty History layout; not proof of compositor presentation'
+            } else {
+                Write-Warning 'Reopen: no independent page-layout marker on the original hub; content unverified'
+            }
+        }
+        Initialize-ArmInput
         Test-RecordingBar 'first'
         Test-RecordingBar 'repeat'
         $idleBar = 'hidden'
@@ -335,9 +338,8 @@ try {
             $null = Wait-Window 'capscr recording' 'absent'
             $idleBar = 'absent'
             Measure-Phase 'post-expiry-tray' $trayState
-            Initialize-ArmInput
             $null = Wait-Window 'capscr recording' 'absent'
-            Test-RecordingBar 'post-expiry' -Routed
+            Test-RecordingBar 'post-expiry'
             Write-Output 'Verified cold rearm and Escape after idle release'
         }
     }
