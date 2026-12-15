@@ -1345,13 +1345,21 @@ impl GifRecorder {
             .unwrap_or_default();
 
         {
+            use std::io::{BufWriter, Write};
+
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(path)?;
-            let mut encoder =
-                Encoder::new(file, out_width as u16, out_height as u16, &global_palette)?;
+            // The GIF encoder emits each 255-byte block and its length
+            // separately. Coalesce them before hitting the file.
+            let mut encoder = Encoder::new(
+                BufWriter::new(file),
+                out_width as u16,
+                out_height as u16,
+                &global_palette,
+            )?;
             encoder.set_repeat(Repeat::Infinite)?;
 
             let mut previous: Option<RgbaImage> = None;
@@ -1430,7 +1438,10 @@ impl GifRecorder {
                 };
                 spare = spare.or(retired);
             }
-        } // encoder and file handle dropped here, so every byte is flushed before the size check
+            // Report trailer and final write errors before the size check;
+            // dropping either writer would silently ignore them.
+            encoder.into_inner()?.flush()?;
+        }
 
         self.finish_gif(path)
     }
