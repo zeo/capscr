@@ -1325,8 +1325,15 @@ impl GifRecorder {
         if opts.palette == GifPalette::Global {
             let num_frames = spool.len();
             let mut samples = Vec::new();
+            let mut last_sample = 0;
             for i in (0..num_frames).step_by((num_frames / 15).max(1)) {
-                let frame = spool.read_frame_reusing(i, spare)?;
+                // Keep duplicate samples and their weight in the palette;
+                // only skip the redundant read of the same stored bytes.
+                let frame = match spare {
+                    Some(frame) if spool.shares_payload(last_sample, i) => frame,
+                    other => spool.read_frame_reusing(i, other)?,
+                };
+                last_sample = i;
                 sample_pixels(frame.as_raw(), &mut samples);
                 spare = Some(frame);
             }
@@ -1348,12 +1355,33 @@ impl GifRecorder {
             encoder.set_repeat(Repeat::Infinite)?;
 
             let mut previous: Option<RgbaImage> = None;
+            let mut previous_idx = 0;
             for (frame_idx, &delay) in delays.iter().enumerate() {
                 // 0-delay frames were folded into a neighbour by the schedule;
                 // skipping them here also skips their disk read + quantize cost
                 if delay == 0 {
                     continue;
                 }
+                // A timing-only repeat of the last *emitted* payload
+                // quantizes to a single transparent pixel. A dropped slot
+                // must not advance this reference; local palettes still
+                // need their normal training and output.
+                if global.is_some()
+                    && previous.is_some()
+                    && spool.shares_payload(previous_idx, frame_idx)
+                {
+                    encoder.write_frame(&Frame {
+                        width: 1,
+                        height: 1,
+                        delay,
+                        dispose: gif::DisposalMethod::Keep,
+                        transparent: Some(skip),
+                        buffer: std::borrow::Cow::Borrowed(&[skip]),
+                        ..Default::default()
+                    })?;
+                    continue;
+                }
+                previous_idx = frame_idx;
                 let frame = spool.read_frame_reusing(frame_idx, spare.take())?;
                 let frame = if frame.dimensions() != (out_width, out_height) {
                     let resized = image::imageops::resize(&frame, out_width, out_height, filter);
@@ -2378,6 +2406,28 @@ mod tests {
             .map(|(x, y)| x.abs_diff(*y) as u64)
             .sum();
         sum as f64 / a.as_raw().len() as f64
+    }
+
+    #[test]
+    fn timing_repeats_follow_the_last_emitted_frame_not_a_dropped_slot() {
+        let recorder = GifRecorder::new(RecordingSettings::default());
+        let mut spool = FrameSpool::create().unwrap();
+        let first = moving_square(0, 32, 24);
+        let second = moving_square(6, 32, 24);
+        assert!(spool.push(&first, Duration::ZERO).unwrap());
+        // The first appearance of the new payload is a sub-2cs slot.
+        assert!(spool.push(&second, Duration::from_millis(100)).unwrap());
+        assert!(spool.repeat_last(Duration::from_millis(101)).unwrap());
+        assert!(spool.repeat_last(Duration::from_millis(200)).unwrap());
+        *recorder.sink.lock().unwrap() = Some(FrameSink::Gif {
+            spool,
+            capture_end: Some(Duration::from_millis(300)),
+        });
+        let (frames, total_cs) = decode_composited(&recorder);
+        assert_eq!(total_cs, 30);
+        assert_eq!(frames.len(), 3);
+        assert_ne!(frames[0], frames[1]);
+        assert_eq!(frames[1], frames[2]);
     }
 
     #[test]

@@ -130,6 +130,13 @@ impl FrameSpool {
         &self.metas
     }
 
+    // Only repeat_last aliases a nonempty payload. Compare within this
+    // spool; an offset alone is not meaningful across recordings.
+    pub(super) fn shares_payload(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (&self.metas[a], &self.metas[b]);
+        a.offset == b.offset && a.width == b.width && a.height == b.height
+    }
+
     pub fn read_frame(&mut self, idx: usize) -> Result<RgbaImage> {
         self.read_frame_reusing(idx, None)
     }
