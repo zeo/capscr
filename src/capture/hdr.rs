@@ -1032,7 +1032,7 @@ mod windows_hdr {
             // never see a 180 turn, so it is undone here
             if duplication.GetDesc().Rotation == DXGI_MODE_ROTATION_ROTATE180 {
                 let bpp = data.len() / (width as usize * height as usize).max(1);
-                data = rotate180_pixels(&data, bpp);
+                rotate180_pixels_in_place(&mut data, bpp);
             }
 
             tracing::info!(
@@ -1052,6 +1052,38 @@ mod windows_hdr {
     // rows are packed, so reversing pixel order turns the frame half way round
     fn rotate180_pixels(data: &[u8], bpp: usize) -> Vec<u8> {
         data.chunks_exact(bpp).rev().flatten().copied().collect()
+    }
+
+    // Readback owns a packed buffer: reverse groups without touching channel order.
+    fn rotate180_pixels_in_place(data: &mut Vec<u8>, bpp: usize) {
+        match bpp {
+            4 if data.len().is_multiple_of(4) => data.as_chunks_mut::<4>().0.reverse(),
+            8 if data.len().is_multiple_of(8) => data.as_chunks_mut::<8>().0.reverse(),
+            _ => *data = rotate180_pixels(data, bpp),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn rotate180_reuses_packed_readback_for_both_pixel_sizes() {
+        for bpp in [4, 8] {
+            for pixels in 0..=17 {
+                let mut packed: Vec<u8> = (0..pixels * bpp).map(|i| i as u8).collect();
+                let expected = rotate180_pixels(&packed, bpp);
+                let pointer = packed.as_ptr();
+                rotate180_pixels_in_place(&mut packed, bpp);
+                assert_eq!(packed, expected);
+                assert_eq!(packed.as_ptr(), pointer);
+            }
+        }
+
+        // Preserve the old fallback for data that is not a packed 4/8-byte frame.
+        for bpp in [3, 4, 8] {
+            let mut unpacked: Vec<u8> = (0..41).collect();
+            let expected = rotate180_pixels(&unpacked, bpp);
+            rotate180_pixels_in_place(&mut unpacked, bpp);
+            assert_eq!(unpacked, expected);
+        }
     }
 
     #[cfg(test)]
