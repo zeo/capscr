@@ -481,6 +481,21 @@ fn thumbnail_pixels(frame: image::DynamicImage) -> image::RgbImage {
     image::DynamicImage::ImageRgba8(small).to_rgb8()
 }
 
+// The animation iterator keeps a full previous frame for disposal. A
+// History tile needs only the first frame over a transparent black canvas.
+// Clear hidden palette colors before JPEG sampling drops the alpha channel.
+fn first_gif_frame(path: &std::path::Path) -> anyhow::Result<RgbaImage> {
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let decoder = image::codecs::gif::GifDecoder::new(file)?;
+    let mut first = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
+    for pixel in first.as_mut().as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            *pixel = [0; 4];
+        }
+    }
+    Ok(first)
+}
+
 fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path)?;
@@ -503,16 +518,7 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
         .unwrap_or("")
         .to_ascii_lowercase();
     let frame = if ext == "gif" {
-        // first frame only; the grid shows a still, the viewer animates
-        use image::AnimationDecoder;
-        let file = std::io::BufReader::new(std::fs::File::open(path)?);
-        let decoder = image::codecs::gif::GifDecoder::new(file)?;
-        let first = decoder
-            .into_frames()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("gif has no frames"))??
-            .into_buffer();
-        image::DynamicImage::ImageRgba8(first)
+        image::DynamicImage::ImageRgba8(first_gif_frame(path)?)
     } else {
         image::open(path)?
     };
@@ -804,6 +810,40 @@ mod thumbnail_request_tests {
         assert!(thumbnail_packed::<3, _>(&small, 2, 1).is_none());
         assert!(thumbnail_packed::<3, _>(&small, 1, 2).is_none());
         assert!(thumbnail_packed::<3, _>(&image::RgbImage::new(0, 0), 1, 1).is_none());
+    }
+
+    #[test]
+    fn gif_thumbnail_uses_the_first_frame_over_transparent_black() {
+        use image::AnimationDecoder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offset.gif");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let palette = [255, 0, 0, 20, 40, 60];
+            let mut encoder = gif::Encoder::new(file, 5, 3, &palette).unwrap();
+            for indices in [[0, 1, 0], [1, 1, 1]] {
+                encoder
+                    .write_frame(&gif::Frame {
+                        width: 3,
+                        height: 1,
+                        left: 1,
+                        top: 1,
+                        transparent: Some(0),
+                        buffer: std::borrow::Cow::Borrowed(&indices),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            encoder.into_inner().unwrap();
+        }
+        let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let decoder = image::codecs::gif::GifDecoder::new(file).unwrap();
+        let expected = decoder.into_frames().next().unwrap().unwrap().into_buffer();
+        let first = first_gif_frame(&path).unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(first.get_pixel(1, 1).0, [0; 4]);
+        assert_eq!(first.get_pixel(2, 1).0, [20, 40, 60, 255]);
     }
 
     #[test]
