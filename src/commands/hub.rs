@@ -412,6 +412,11 @@ pub fn open_hub_window(app: &AppHandle) {
     };
     if window_is_open(app, HUB_LABEL) {
         fit_window_to_work_area(app, HUB_LABEL, HUB_MIN_SIZE);
+        // a hidden hub (closed to the tray, or hidden for a capture) also hid its
+        // page, and only Show tells the page it is visible again: Focus maps the
+        // window but leaves the page hidden, and windows sends no occlusion change
+        // that would wake it, so the reopened hub stayed blank with its timers paused
+        windows.act(HUB_LABEL, WindowAction::Show);
         windows.act(HUB_LABEL, WindowAction::Focus);
         return;
     }
