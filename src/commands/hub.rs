@@ -73,8 +73,7 @@ pub fn prewarm_hub_window(app: &AppHandle) {
         .ui
         .free_memory_when_hidden;
     if cfg!(target_os = "linux") || free_memory || window_is_open(app, HUB_LABEL) {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        trim_heap_soon();
+        crate::heap::trim_soon();
         return;
     }
     if let Some(windows) = app.windows() {
@@ -289,8 +288,10 @@ pub fn close_requested(app: &AppHandle, label: &str) -> bool {
 }
 
 pub fn window_closed(label: &str) {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    trim_heap_soon();
+    // a closed window's page is freed when its engine worker ends, a moment
+    // after the close; startup asks too, for what loading config, plugins and
+    // the tray left behind with no window open
+    crate::heap::trim_soon();
     if label == EDITOR_LABEL {
         app_state()
             .editor_close_guarded
@@ -298,36 +299,6 @@ pub fn window_closed(label: &str) {
     }
     if label.starts_with("pin_") {
         forget_pin(label, app_state());
-    }
-}
-
-// glibc keeps the pages a closed window's page freed mapped in their arenas,
-// and ceri hands memory back only for mimalloc and windows working sets, so a
-// tray that once showed the hub, the editor or a selector kept that peak heap
-// resident. the page is freed when its engine worker thread ends, a moment
-// after the close, so the trim waits for it; closes in a burst share one trim.
-// startup asks for one too, for what loading config, plugins and the tray
-// left behind with no window open
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_heap_soon() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static SCHEDULED: AtomicBool = AtomicBool::new(false);
-    if SCHEDULED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("capscr-heap-trim".into())
-        .stack_size(64 * 1024)
-        .spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            SCHEDULED.store(false, Ordering::Release);
-            // safety: malloc_trim only returns free pages of every arena to the system
-            unsafe {
-                libc::malloc_trim(0);
-            }
-        });
-    if spawned.is_err() {
-        SCHEDULED.store(false, Ordering::Release);
     }
 }
 

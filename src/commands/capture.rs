@@ -117,6 +117,9 @@ pub(crate) struct CaptureGate<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
 impl Drop for CaptureGate<'_> {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        // the frozen frame, the selection and a clipboard-only capture's copies
+        // are dropped by now
+        crate::heap::trim_soon();
     }
 }
 
@@ -914,9 +917,14 @@ impl PendingFileMutation {
 
 impl Drop for PendingFileMutation {
     fn drop(&mut self) {
-        app_state()
+        let before = app_state()
             .pending_file_mutations
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        // the last save, recording, upload or edit in flight just ended; its
+        // encoder buffers are freed but still resident until the heap is trimmed
+        if before == 1 {
+            crate::heap::trim_soon();
+        }
     }
 }
 
