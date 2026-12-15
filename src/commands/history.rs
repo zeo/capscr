@@ -496,6 +496,136 @@ fn first_gif_frame(path: &std::path::Path) -> anyhow::Result<RgbaImage> {
     Ok(first)
 }
 
+fn png_rows_thumbnail(source: &mut (impl std::io::BufRead + std::io::Seek)) -> Option<image::RgbImage> {
+    use png::{BitDepth, ColorType};
+    let mut limits = image::Limits::default();
+    let mut decoder = png::Decoder::new_with_limits(
+        source,
+        png::Limits {
+            bytes: usize::try_from(limits.max_alloc?).ok()?,
+        },
+    );
+    decoder.set_ignore_text_chunk(false);
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let header = decoder.read_header_info().ok()?;
+    let (width, height) = (header.width, header.height);
+    let (kind, channels) = match header.color_type {
+        ColorType::Rgb => (image::ColorType::Rgb8, 3),
+        ColorType::Rgba => (image::ColorType::Rgba8, 4),
+        _ => return None,
+    };
+    if header.interlaced || header.bit_depth != BitDepth::Eight || width <= 480
+        || u64::from(width).checked_mul(u64::from(height))?.checked_mul(channels)? < 8 * 1024 * 1024
+    {
+        return None;
+    }
+    limits.reserve_buffer(width, height, kind).ok()?;
+    let mut decoder = decoder.read_info().ok()?;
+    let info = decoder.info();
+    if info.animation_control.is_some() || info.frame_control.is_some() || info.trns.is_some()
+        || info.icc_profile.is_some() || info.coding_independent_code_points.is_some()
+        || info.gama_chunk.is_some() || info.chrm_chunk.is_some()
+        || info.exif_metadata.is_some() || info.sbit.is_some()
+        || info.mastering_display_color_volume.is_some() || info.content_light_level.is_some()
+        || decoder.output_color_type() != (info.color_type, BitDepth::Eight)
+    {
+        return None;
+    }
+    match channels {
+        3 => thumbnail_png_rows_pixels::<3>(&mut decoder, width, height),
+        _ => thumbnail_png_rows_pixels::<4>(&mut decoder, width, height),
+    }
+}
+
+// Use the same non-interpolated box endpoints and rounded component means
+// as thumbnail_packed, but retain only the last decoded row across overlaps.
+fn thumbnail_png_rows_pixels<const CHANNELS: usize>(
+    decoder: &mut png::Reader<impl std::io::BufRead + std::io::Seek>,
+    width: u32,
+    height: u32,
+) -> Option<image::RgbImage> {
+    const THUMB_WIDTH: u32 = 480;
+    let scale = (THUMB_WIDTH as f32 / width as f32).min(1.0);
+    let w = ((width as f32 * scale) as u32).max(1);
+    let h = ((height as f32 * scale) as u32).max(1);
+    if h < 4 || h > height || w > width {
+        return None;
+    }
+    let span = |i: u32, factor: f32, limit: u32| {
+        let start = i as f32 * factor;
+        let lo = (start.ceil() as u32).min(limit.saturating_sub(1));
+        let hi = ((start + factor).ceil() as u32).min(limit);
+        (lo < hi).then_some(lo as usize..hi as usize)
+    };
+    let x_scale = width as f32 / w as f32;
+    let y_scale = height as f32 / h as f32;
+    let columns = (0..w)
+        .map(|x| span(x, x_scale, width))
+        .collect::<Option<Vec<_>>>()?;
+    let mut row_sums = vec![[0u32; 3]; columns.len()];
+    let mut totals = vec![[0u32; 3]; columns.len()];
+    let mut small = image::RgbImage::new(w, h);
+    let mut read = 0;
+    for (out_y, out) in small.rows_mut().enumerate() {
+        let rows = span(out_y as u32, y_scale, height)?;
+        if rows.start > read || rows.start + 1 < read {
+            return None;
+        }
+        let row_count = rows.len();
+        if columns.iter().any(|c| c.len().saturating_mul(row_count) > u32::MAX as usize / 256) {
+            return None;
+        }
+        totals.fill([0; 3]);
+        for y in rows {
+            if y == read {
+                let pixels = decoder.next_row().ok()??;
+                let data = pixels.data().as_chunks::<CHANNELS>().0;
+                if data.len() != width as usize {
+                    return None;
+                }
+                for (out, col) in row_sums.iter_mut().zip(&columns) {
+                    let mut sum = [0; 3];
+                    for pixel in &data[col.clone()] {
+                        sum[0] += u32::from(pixel[0]);
+                        sum[1] += u32::from(pixel[1]);
+                        sum[2] += u32::from(pixel[2]);
+                    }
+                    *out = sum;
+                }
+                read += 1;
+            }
+            for (bucket, sum) in totals.iter_mut().zip(&row_sums) {
+                bucket[0] += sum[0];
+                bucket[1] += sum[1];
+                bucket[2] += sum[2];
+            }
+        }
+        for ((target, col), sum) in out.zip(&columns).zip(&totals) {
+            let count = (row_count * col.len()) as u32;
+            target.0 = sum.map(|v| ((v + count / 2) / count) as u8);
+        }
+    }
+    // Consume the same IDAT tail as next_frame; don't parse later metadata
+    // chunks the old decoder never read.
+    if read != height as usize || decoder.next_row().ok()?.is_some() {
+        return None;
+    }
+    Some(small)
+}
+
+fn thumbnail_png(path: &std::path::Path) -> anyhow::Result<image::RgbImage> {
+    use std::io::Seek;
+    let mut source = std::io::BufReader::new(std::fs::File::open(path)?);
+    if let Some(thumbnail) = png_rows_thumbnail(&mut source) {
+        return Ok(thumbnail);
+    }
+    // Unsupported formats and failed decodes keep the old output/error and
+    // are replayed from the same held source rather than reopening the path.
+    source.rewind()?;
+    let frame = image::ImageReader::with_format(source, image::ImageFormat::Png).decode()?;
+    Ok(thumbnail_pixels(frame))
+}
+
 fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(path)?;
@@ -517,12 +647,16 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let frame = if ext == "gif" {
-        image::DynamicImage::ImageRgba8(first_gif_frame(path)?)
+    let rgb = if ext == "png" && meta.is_file() {
+        thumbnail_png(path)?
     } else {
-        image::open(path)?
+        let frame = if ext == "gif" {
+            image::DynamicImage::ImageRgba8(first_gif_frame(path)?)
+        } else {
+            image::open(path)?
+        };
+        thumbnail_pixels(frame)
     };
-    let rgb = thumbnail_pixels(frame);
     // atomic-ish: encode to a temp name then rename, so a torn write never
     // caches as a valid thumb
     let staging =
