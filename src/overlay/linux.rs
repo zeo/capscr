@@ -257,15 +257,31 @@ fn compose_frozen_region(rect: Rectangle, surfaces: &[SelectorSurface]) -> Optio
         let source_y = ((y0 - surface.rect.1) as f64 * scale_y).round() as u32;
         let source_right = ((x1 - surface.rect.0) as f64 * scale_x).round() as u32;
         let source_bottom = ((y1 - surface.rect.1) as f64 * scale_y).round() as u32;
+        let source_width = source_right.saturating_sub(source_x);
+        let source_height = source_bottom.saturating_sub(source_y);
+        let destination_width = ((x1 - x0) as f64 * target_scale_x).round().max(1.0) as u32;
+        let destination_height = ((y1 - y0) as f64 * target_scale_y).round().max(1.0) as u32;
+        let destination_x = ((x0 - rect.x) as f64 * target_scale_x).round() as i64;
+        let destination_y = ((y0 - rect.y) as f64 * target_scale_y).round() as i64;
+        // Stitch unscaled pieces directly from their source frames. A
+        // single piece can instead own the exact crop returned below.
+        if !single && (source_width, source_height) == (destination_width, destination_height) {
+            crate::capture::overlay_crop(
+                captured.get_or_insert_with(|| RgbaImage::new(target_width, target_height)),
+                &surface.frame,
+                (source_x, source_y, source_width, source_height),
+                destination_x,
+                destination_y,
+            );
+            continue;
+        }
         let piece = crate::capture::crop_rgba(
             &surface.frame,
             source_x,
             source_y,
-            source_right.saturating_sub(source_x),
-            source_bottom.saturating_sub(source_y),
+            source_width,
+            source_height,
         );
-        let destination_width = ((x1 - x0) as f64 * target_scale_x).round().max(1.0) as u32;
-        let destination_height = ((y1 - y0) as f64 * target_scale_y).round().max(1.0) as u32;
         let piece = if piece.width() == destination_width && piece.height() == destination_height {
             piece
         } else {
@@ -276,8 +292,6 @@ fn compose_frozen_region(rect: Rectangle, surfaces: &[SelectorSurface]) -> Optio
                 image::imageops::FilterType::CatmullRom,
             )
         };
-        let destination_x = ((x0 - rect.x) as f64 * target_scale_x).round() as i64;
-        let destination_y = ((y0 - rect.y) as f64 * target_scale_y).round() as i64;
         // Only the fresh crop or resize can become the result. The selector
         // still owns its frozen surface, even for a whole-output selection.
         if single

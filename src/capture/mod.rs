@@ -126,6 +126,22 @@ pub(crate) fn compose_region(
         if source_width == 0 || source_height == 0 {
             continue;
         }
+        let destination_width = ((x1 - x0) as f64 * target_scale_x).round() as u32;
+        let destination_height = ((y1 - y0) as f64 * target_scale_y).round() as u32;
+        let destination_x = ((x0 - region.x) as f64 * target_scale_x).round() as i64;
+        let destination_y = ((y0 - region.y) as f64 * target_scale_y).round() as i64;
+        // Stitch unscaled pieces directly from their source frames. A
+        // single piece can instead own the exact crop returned below.
+        if !single && (source_width, source_height) == (destination_width, destination_height) {
+            overlay_crop(
+                captured.get_or_insert_with(canvas),
+                &frame,
+                (source_x, source_y, source_width, source_height),
+                destination_x,
+                destination_y,
+            );
+            continue;
+        }
         let piece = if source_x == 0
             && source_y == 0
             && (source_width, source_height) == frame.dimensions()
@@ -134,8 +150,6 @@ pub(crate) fn compose_region(
         } else {
             crop_rgba(&frame, source_x, source_y, source_width, source_height)
         };
-        let destination_width = ((x1 - x0) as f64 * target_scale_x).round() as u32;
-        let destination_height = ((y1 - y0) as f64 * target_scale_y).round() as u32;
         let piece = if piece.width() == destination_width && piece.height() == destination_height {
             piece
         } else {
@@ -146,8 +160,6 @@ pub(crate) fn compose_region(
                 image::imageops::FilterType::CatmullRom,
             )
         };
-        let destination_x = ((x0 - region.x) as f64 * target_scale_x).round() as i64;
-        let destination_y = ((y0 - region.y) as f64 * target_scale_y).round() as i64;
         // A single piece can own the result only when it exactly covers
         // the canvas after rounding. Don't keep excess backing storage.
         if single
@@ -172,27 +184,54 @@ pub(crate) fn compose_region(
 // Delegate clipping and nonopaque sources to image's blend math.
 #[cfg(target_os = "linux")]
 pub(crate) fn overlay_region(canvas: &mut RgbaImage, piece: &RgbaImage, x: i64, y: i64) {
-    let (Ok(left), Ok(top)) = (u32::try_from(x), u32::try_from(y)) else {
-        return image::imageops::overlay(canvas, piece, x, y);
+    overlay_crop(canvas, piece, (0, 0, piece.width(), piece.height()), x, y);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn overlay_crop(
+    canvas: &mut RgbaImage,
+    frame: &RgbaImage,
+    (sx, sy, width, height): (u32, u32, u32, u32),
+    x: i64,
+    y: i64,
+) {
+    let blend = |canvas: &mut RgbaImage| {
+        if sx == 0 && sy == 0 && frame.dimensions() == (width, height) {
+            image::imageops::overlay(canvas, frame, x, y);
+        } else {
+            let crop = image::imageops::crop_imm(frame, sx, sy, width, height);
+            image::imageops::overlay(canvas, &*crop, x, y);
+        }
     };
-    let (width, height) = piece.dimensions();
+
+    let (Ok(left), Ok(top)) = (u32::try_from(x), u32::try_from(y)) else {
+        return blend(canvas);
+    };
+    let width = width.min(frame.width().saturating_sub(sx));
+    let height = height.min(frame.height().saturating_sub(sy));
     if width == 0 || height == 0 {
         return;
     }
-    let pixels = &piece.as_raw()[..width as usize * height as usize * 4];
-    let (blocks, tail) = pixels.as_chunks::<4>().0.as_chunks::<16>();
+    let rows = (0..height as usize).map(|i| {
+        let start = ((sy as usize + i) * frame.width() as usize + sx as usize) * 4;
+        &frame.as_raw()[start..start + width as usize * 4]
+    });
+    let opaque = |row: &[u8]| {
+        let (blocks, tail) = row.as_chunks::<4>().0.as_chunks::<16>();
+        blocks
+            .iter()
+            .all(|b| b.iter().fold(255, |a, p| a & p[3]) == 255)
+            && tail.iter().all(|p| p[3] == 255)
+    };
     if width > canvas.width().saturating_sub(left)
         || height > canvas.height().saturating_sub(top)
-        || blocks
-            .iter()
-            .any(|b| b.iter().fold(255, |a, p| a & p[3]) != 255)
-        || tail.iter().any(|p| p[3] != 255)
+        || !rows.clone().all(opaque)
     {
-        return image::imageops::overlay(canvas, piece, x, y);
+        return blend(canvas);
     }
     let stride = canvas.width() as usize * 4;
     let start = top as usize * stride + left as usize * 4;
-    for (i, row) in pixels.chunks_exact(width as usize * 4).enumerate() {
+    for (i, row) in rows.enumerate() {
         let offset = start + i * stride;
         canvas.as_mut()[offset..offset + row.len()].copy_from_slice(row);
     }
@@ -1399,6 +1438,28 @@ mod tests {
                 image::imageops::overlay(&mut expected, &frame, x, y);
                 overlay_region(&mut actual, &frame, x, y);
                 assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stitched_crops_use_source_stride_and_only_selected_pixels() {
+        let background = RgbaImage::from_pixel(47, 19, image::Rgba([91, 28, 72, 179]));
+        for alpha in [255, 0, 120] {
+            let frame = RgbaImage::from_fn(53, 14, |x, y| {
+                let a = if x == 39 && y == 10 { alpha } else { 255 };
+                image::Rgba([x as u8, y as u8, 77, a])
+            });
+            for (sx, sy, w, h) in [(5, 2, 35, 9), (7, 3, 32, 8), (51, 9, 20, 7), (0, 1, 0, 5)] {
+                let crop = crop_rgba(&frame, sx, sy, w, h);
+                for (x, y) in [(1, 2), (-4, -2), (36, 15)] {
+                    let mut expected = background.clone();
+                    let mut actual = background.clone();
+                    image::imageops::overlay(&mut expected, &crop, x, y);
+                    overlay_crop(&mut actual, &frame, (sx, sy, w, h), x, y);
+                    assert_eq!(actual, expected);
+                }
             }
         }
     }
