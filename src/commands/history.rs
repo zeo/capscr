@@ -1,13 +1,23 @@
 use super::*;
 
+enum HistoryScan {
+    Footer,
+    Grid(usize),
+}
+
 fn scan_captures(
     output: &std::path::Path,
     cache: Option<&std::path::Path>,
-    limit: usize,
+    scan: HistoryScan,
 ) -> Vec<HistoryEntry> {
     use std::cmp::Reverse;
     use std::collections::HashSet;
     use std::path::Path;
+
+    let (limit, include_hdr) = match scan {
+        HistoryScan::Footer => (1, false),
+        HistoryScan::Grid(limit) => (limit, true),
+    };
 
     // Keep only a bounded window of candidates. Defer full paths, HDR lookup
     // and upload metadata until we know which rows the UI will receive.
@@ -52,7 +62,11 @@ fn scan_captures(
             let name = entry.file_name();
             let text = name.to_str();
             if let Some(sidecar) = text.filter(|s| s.ends_with(".hdr.png")) {
-                filenames.insert(sidecar.into());
+                // Both views exclude sidecars. Only the grid needs to
+                // remember their names to mark matching captures.
+                if include_hdr {
+                    filenames.insert(sidecar.into());
+                }
                 continue;
             }
             let Some(ext) = Path::new(&name).extension().and_then(|e| e.to_str()) else {
@@ -115,7 +129,8 @@ fn scan_captures(
         .into_iter()
         .map(|row| {
             let path = row.root.join(&row.name);
-            let has_hdr = !filenames.is_empty()
+            let has_hdr = include_hdr
+                && !filenames.is_empty()
                 && path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -152,7 +167,7 @@ fn latest_capture_in(
     output: &std::path::Path,
     cache: Option<&std::path::Path>,
 ) -> Option<LatestCapture> {
-    scan_captures(output, cache, 1)
+    scan_captures(output, cache, HistoryScan::Footer)
         .pop()
         .map(|row| LatestCapture {
             path: row.path,
@@ -167,7 +182,7 @@ pub fn latest_capture(state: &AppState) -> Option<LatestCapture> {
 
 pub fn list_captures(state: &AppState) -> Result<Vec<HistoryEntry>, String> {
     let dir = state.config.lock().unwrap().output.directory.clone();
-    let mut entries = scan_captures(&dir, history_dir().as_deref(), 1000);
+    let mut entries = scan_captures(&dir, history_dir().as_deref(), HistoryScan::Grid(1000));
     state.with_upload_records(|records| {
         for entry in &mut entries {
             entry.uploads = records
@@ -519,7 +534,7 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
 
 #[cfg(test)]
 mod history_scan_tests {
-    use super::{latest_capture_in, scan_captures};
+    use super::{latest_capture_in, scan_captures, HistoryScan};
     use std::fs;
 
     #[test]
@@ -534,7 +549,7 @@ mod history_scan_tests {
         fs::write(cache.path().join("movie.MP4"), b"movie").unwrap();
         fs::write(cache.path().join("notes.txt"), b"ignored").unwrap();
 
-        let scan = || scan_captures(out.path(), Some(cache.path()), 10);
+        let scan = || scan_captures(out.path(), Some(cache.path()), HistoryScan::Grid(10));
         let rows = scan();
         assert_eq!(rows.len(), 2);
         let still = rows.iter().find(|r| r.filename == "still.JPG").unwrap();
@@ -560,7 +575,7 @@ mod history_scan_tests {
         fs::create_dir(out.path().join("folder.png")).unwrap();
 
         let check_still = || {
-            let rows = scan_captures(out.path(), Some(&cache), 1000);
+            let rows = scan_captures(out.path(), Some(&cache), HistoryScan::Grid(1000));
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].filename, "still.JPG");
             assert!(rows[0].has_hdr);
@@ -578,7 +593,7 @@ mod history_scan_tests {
         check_still();
 
         fs::write(cache.join("other.GIF"), b"cache").unwrap();
-        let rows = scan_captures(out.path(), Some(&cache), 1000);
+        let rows = scan_captures(out.path(), Some(&cache), HistoryScan::Grid(1000));
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|row| row.is_gif && !row.has_hdr));
     }
@@ -597,7 +612,7 @@ mod history_scan_tests {
         fs::write(cache.path().join("not.a.PNG2"), b"ignored").unwrap();
         fs::write(cache.path().join("notes"), b"ignored").unwrap();
 
-        let mut rows = scan_captures(out.path(), Some(cache.path()), 1000);
+        let mut rows = scan_captures(out.path(), Some(cache.path()), HistoryScan::Grid(1000));
         rows.sort_by(|a, b| a.filename.cmp(&b.filename));
         assert_eq!(rows.len(), names.len());
         for (row, name) in rows.iter().zip(names) {
@@ -627,7 +642,7 @@ mod history_scan_tests {
                 .set_modified(stamp)
                 .unwrap();
         }
-        let first = &scan_captures(out.path(), Some(cache.path()), 1000)[0];
+        let first = &scan_captures(out.path(), Some(cache.path()), HistoryScan::Grid(1000))[0];
         let footer = latest().unwrap();
         assert_eq!(footer.path, first.path);
         assert_eq!(footer.filename, first.filename);
@@ -637,6 +652,25 @@ mod history_scan_tests {
             .set_modified(stamp + std::time::Duration::from_secs(5))
             .unwrap();
         assert_eq!(latest().unwrap().filename, "new.MP4");
+    }
+
+    #[test]
+    fn footer_skips_newer_sidecars_but_single_row_grid_keeps_hdr() {
+        let out = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let path = cache.path().join("still.JPG");
+        fs::File::create(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
+        fs::write(out.path().join("still.hdr.png"), b"hdr").unwrap();
+        fs::write(cache.path().join("orphan.hdr.png"), b"hdr").unwrap();
+        let grid = scan_captures(out.path(), Some(cache.path()), HistoryScan::Grid(1));
+        assert_eq!(grid.len(), 1);
+        assert!(grid[0].has_hdr);
+        let footer = latest_capture_in(out.path(), Some(cache.path())).unwrap();
+        assert_eq!(footer.path, grid[0].path);
+        assert_eq!(footer.filename, "still.JPG");
     }
 
     #[test]
@@ -654,7 +688,7 @@ mod history_scan_tests {
                 .unwrap();
         }
 
-        let scan = || scan_captures(out.path(), Some(cache.path()), 2);
+        let scan = || scan_captures(out.path(), Some(cache.path()), HistoryScan::Grid(2));
         let rows = scan();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.is_gif));
