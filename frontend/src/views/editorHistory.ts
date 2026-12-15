@@ -35,11 +35,23 @@ export const undo = <B>(h: History<B>): History<B> => (canUndo(h) ? { ...h, inde
 
 export const redo = <B>(h: History<B>): History<B> => (canRedo(h) ? { ...h, index: h.index + 1 } : h);
 
+function append<B>(h: History<B>, next: Snapshot<B>): History<B> {
+  const prefix = canRedo(h) ? h.states.slice(0, h.index + 1) : h.states;
+  const states = prefix.concat([next]);
+  const saved = h.saved > h.index ? -1 : h.saved;
+  return { states, index: states.length - 1, saved };
+}
+
+// Shape edits reuse the current bitmap. Dropping redo states can only
+// reduce the number of bases, so don't recount them on every nudge.
+export function pushOps<B>(h: History<B>, ops: Op[]): History<B> {
+  return append(h, { base: current(h).base, ops });
+}
+
 // drops the redo branch, then the oldest states once more than maxBases
 // distinct base images are held, since each base can be a full-size bitmap
 export function push<B>(h: History<B>, next: Snapshot<B>, maxBases = MAX_BASES): History<B> {
-  let states = [...h.states.slice(0, h.index + 1), next];
-  let saved = h.saved > h.index ? -1 : h.saved;
+  let { states, saved } = append(h, next);
   const bases = new Set(states.map((s) => s.base));
   for (let excess = bases.size - maxBases; excess > 0; excess--) {
     const oldest = states[0].base;

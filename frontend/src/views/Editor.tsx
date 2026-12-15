@@ -859,7 +859,7 @@ export function Editor() {
     const h = history();
     setLiveOps(null);
     if (!h || list === hist.current(h).ops) return;
-    setHistory(hist.push(h, { base: hist.current(h).base, ops: list }));
+    setHistory(hist.pushOps(h, list));
   }
 
   function pushBase(base: Base) {

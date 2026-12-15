@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Op } from "./editorShapes";
-import { canRedo, canUndo, createHistory, current, isDirty, markSaved, push, redo, undo, type History } from "./editorHistory";
+import { canRedo, canUndo, createHistory, current, isDirty, markSaved, push, pushOps, redo, undo, type History } from "./editorHistory";
 
 const step = (n: number): Op => ({ kind: "step", center: { x: n, y: n }, number: n, color: "#ff0000", radius: 10 });
 
@@ -61,6 +61,33 @@ describe("editor history", () => {
     expect(h.saved).toBe(-1);
     expect(isDirty(h)).toBe(true);
     expect(isDirty(undo(h))).toBe(true);
+  });
+
+  it("keeps shape-only edits equivalent after undo, late saves and bitmap eviction", () => {
+    let fast = createHistory("original");
+    let full = fast;
+    for (let i = 0; i < 5; i++) {
+      const base = { base: `crop-${i}`, ops: [] };
+      fast = push(fast, base, 3);
+      full = push(full, base, 3);
+      const old = fast;
+      const written = current(fast);
+      const list = [step(i)];
+      fast = pushOps(fast, list);
+      full = push(full, { base: base.base, ops: list }, 3);
+      expect(current(old)).toBe(written);
+      expect(canRedo(old)).toBe(false);
+      fast = markSaved(fast, written);
+      full = markSaved(full, written);
+      expect(fast).toEqual(full);
+      expect(isDirty(undo(fast))).toBe(false);
+    }
+    const saved = markSaved(fast);
+    const branch = pushOps(undo(saved), [step(42)]);
+    expect(canRedo(branch)).toBe(false);
+    expect(branch.saved).toBe(-1);
+    expect(markSaved(branch, current(saved)).saved).toBe(-1);
+    expect(current(branch).base).toBe(current(saved).base);
   });
 
   it("caps distinct bases and drops every state of the oldest one", () => {
