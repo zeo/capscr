@@ -7,7 +7,7 @@ import {
   Trash2,
   ExternalLink,
   SlidersHorizontal,
-} from "lucide-solid";
+} from "../icons";
 import { opener } from "../host";
 import { Section } from "../components/Section";
 import {

@@ -1,5 +1,5 @@
 import { createResource, createSignal, For, Show } from "solid-js";
-import { Save, FolderOpen, Zap } from "lucide-solid";
+import { Save, FolderOpen, Zap } from "../icons";
 import { dialog } from "../host";
 import { Section } from "../components/Section";
 import { api, AppConfig, ConnectionTestReport, UploadConfig } from "../api";

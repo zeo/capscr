@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { appWindow, fileSrc } from "../host";
-import { X } from "lucide-solid";
+import { X } from "../icons";
 import { api } from "../api";
 
 export function PinView(props: { label: string }) {

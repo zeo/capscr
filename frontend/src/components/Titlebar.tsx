@@ -1,6 +1,6 @@
 import { onCleanup, onMount, createSignal, Show, type JSX } from "solid-js";
 import { appWindow as win } from "../host";
-import { Minus, Square, Copy as Restore, X } from "lucide-solid";
+import { Minus, Square, Copy as Restore, X } from "../icons";
 
 interface Props {
   context?: string;

@@ -1,6 +1,6 @@
 import { createEffect, createResource, createSignal, For, lazy, Match, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import { appWindow as win, invoke, listen, opener, windowLabel, type Unlisten } from "./host";
-import { Copy, ExternalLink, Trash2, X, Download } from "lucide-solid";
+import { Copy, ExternalLink, Trash2, X, Download } from "./icons";
 import { Titlebar } from "./components/Titlebar";
 import { api, type AppConfig, type CaptureMode, HotkeyDiagnostics, UpdateInfo } from "./api";
 import { configDirty, setConfigDirty } from "./dirty";

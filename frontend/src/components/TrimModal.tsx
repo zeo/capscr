@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { fileSrc } from "../host";
-import { Film, Scissors, X } from "lucide-solid";
+import { Film, Scissors, X } from "../icons";
 import { api } from "../api";
 
 function fmt(s: number): string {

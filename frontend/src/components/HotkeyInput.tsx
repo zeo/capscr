@@ -1,6 +1,6 @@
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import { listen, type Unlisten } from "../host";
-import { X } from "lucide-solid";
+import { X } from "../icons";
 import {
   splitHotkey,
   eventToHotkey,

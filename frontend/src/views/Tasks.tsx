@@ -1,6 +1,6 @@
 import { createResource, createSignal, For, onCleanup, Show } from "solid-js";
 import { listen } from "../host";
-import { Plus, Terminal, Trash2, Zap } from "lucide-solid";
+import { Plus, Terminal, Trash2, Zap } from "../icons";
 import { api, type CaptureTask, type HotkeyDiagnostics } from "../api";
 import { HotkeyInput } from "../components/HotkeyInput";
 import {

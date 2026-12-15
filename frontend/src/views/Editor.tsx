@@ -26,7 +26,7 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   Trash2,
-} from "lucide-solid";
+} from "../icons";
 import { Titlebar } from "../components/Titlebar";
 import {
   bboxOf,

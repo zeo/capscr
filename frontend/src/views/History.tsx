@@ -25,7 +25,7 @@ import {
   X,
   Type,
   Pin,
-} from "lucide-solid";
+} from "../icons";
 import { api, type HistoryEntry } from "../api";
 import type { CaptureHistory } from "../captureHistory";
 import { createThumbnailQueue } from "./thumbnailQueue";

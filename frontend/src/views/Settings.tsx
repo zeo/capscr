@@ -12,7 +12,7 @@ import {
   VideoEncoder,
 } from "../api";
 import { configDirty, setConfigDirty } from "../dirty";
-import { FolderOpen, RotateCcw, Save } from "lucide-solid";
+import { FolderOpen, RotateCcw, Save } from "../icons";
 import { applySavedConfig, config, mutateConfig } from "../store";
 import { commitNumber } from "../num";
 import { IS_LINUX } from "../keys";
