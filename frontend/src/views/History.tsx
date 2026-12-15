@@ -28,6 +28,7 @@ import {
 } from "lucide-solid";
 import { api, type HistoryEntry } from "../api";
 import type { CaptureHistory } from "../captureHistory";
+import { createThumbnailQueue } from "./thumbnailQueue";
 import { createHistoryHints } from "./historyHints";
 import { hdrSupported } from "../hdrSupport";
 import { TrimModal } from "../components/TrimModal";
@@ -58,6 +59,7 @@ const latestUpload = (e: HistoryEntry) => e.uploads[e.uploads.length - 1];
 const fileOnly = (e: HistoryEntry) =>
   e.is_gif || e.is_mp4 || /\.(avif|jxl)$/i.test(e.path);
 
+const requestThumbnail = createThumbnailQueue(api.historyThumbnail);
 const THUMB_CACHE_LIMIT = 2000;
 const thumbCache = new Map<string, string>();
 
@@ -82,22 +84,16 @@ function ThumbImg(props: { path: string; alt: string; cacheKey: string }) {
       setThumb(cached);
       return;
     }
-    let cancelled = false;
     setThumb(null);
     setFailed(false);
-    void api
-      .historyThumbnail(path)
-      .then((resolved) => {
-        if (cancelled) return;
-        cacheThumb(key, resolved);
-        setThumb(resolved);
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
-    onCleanup(() => {
-      cancelled = true;
-    });
+    onCleanup(requestThumbnail(path, (resolved) => {
+      if (!resolved) {
+        setFailed(true);
+        return;
+      }
+      cacheThumb(key, resolved);
+      setThumb(resolved);
+    }));
   });
 
   return (
