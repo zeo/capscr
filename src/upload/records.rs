@@ -47,9 +47,9 @@ impl<'de> Deserialize<'de> for RecordMap {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
                 let mut entries = Vec::with_capacity(1);
                 Vec::deserialize_in_place(d, &mut entries)?;
-                if entries.is_empty() {
-                    entries.shrink_to_fit();
-                }
+                // Vec growth rounds two or three uploads up to four full
+                // records. The map stays live even after History closes.
+                entries.shrink_to_fit();
                 Ok(Self(entries))
             }
         }
@@ -122,6 +122,11 @@ impl UploadRecords {
             .entry(capture)
             .or_insert_with(|| Vec::with_capacity(1));
         entries.retain(|e| e.url != entry.url);
+        // Grow the common first and second slots exactly, but keep
+        // geometric growth for longer lists.
+        if entries.len() < 2 {
+            entries.reserve_exact(1);
+        }
         entries.push(entry);
         while self.by_capture.len() > MAX_RECORDED_CAPTURES {
             let oldest = self
@@ -143,6 +148,8 @@ impl UploadRecords {
         entries.retain(|e| e.url != url);
         if entries.is_empty() {
             self.by_capture.remove(capture);
+        } else if entries.len() == 1 || entries.len() <= entries.capacity() / 4 {
+            entries.shrink_to_fit();
         }
         self.save()
     }
@@ -221,6 +228,24 @@ mod tests {
         assert_eq!(reopened.by_capture["a"].capacity(), 1);
         reopened.add("a".into(), entry("v", 2)).unwrap();
         assert_eq!(reopened.entries("a"), &[entry("u", 1), entry("v", 2)]);
+    }
+
+    #[test]
+    fn repeated_uploads_keep_compact_storage_and_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("uploads.json");
+        let mut records = UploadRecords::load(file.clone());
+        records.add("a".into(), entry("u", 1)).unwrap();
+        records.add("a".into(), entry("v", 2)).unwrap();
+        assert_eq!(records.by_capture["a"].capacity(), 2);
+        records.add("a".into(), entry("w", 3)).unwrap();
+
+        let mut reopened = UploadRecords::load(file.clone());
+        assert_eq!(reopened.by_capture["a"].capacity(), 3);
+        reopened.remove("a", "u").unwrap();
+        reopened.remove("a", "v").unwrap();
+        assert_eq!(reopened.by_capture["a"].capacity(), 1);
+        assert_eq!(UploadRecords::load(file).entries("a"), &[entry("w", 3)]);
     }
 
     #[test]
