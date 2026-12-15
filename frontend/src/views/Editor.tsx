@@ -1166,11 +1166,26 @@ export function Editor() {
     return (imagePath() ?? "").split(".").pop()?.toLowerCase() ?? "png";
   }
 
-  async function exportBytes(mime: string): Promise<Uint8Array> {
+  async function exportBytes(mime: string, releaseScratch = false): Promise<Uint8Array> {
+    const base = releaseScratch ? snapshot()?.base : undefined;
     const canvas = bake();
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error(`toBlob(${mime}) failed`))), mime);
-    });
+    const ownedScratch = base !== undefined && canvas !== base;
+    let blob: Blob;
+    try {
+      blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error(`toBlob(${mime}) failed`))), mime);
+      });
+    } finally {
+      if (ownedScratch) {
+        // The snapshot used for encoding is done. Release only this temporary
+        // backing store, never a canvas borrowed from the undo history.
+        try {
+          canvas.width = 0;
+        } catch {
+          // Reclaiming scratch must not change the export result.
+        }
+      }
+    }
     return new Uint8Array(await blob.arrayBuffer());
   }
 
@@ -1195,7 +1210,7 @@ export function Editor() {
     try {
       // encode in the source file's format so a .jpg path never receives
       // PNG bytes that downstream tools would misread
-      const bytes = await exportBytes(mime);
+      const bytes = await exportBytes(mime, true);
       const savedPath = await invoke<string>("save_edited_image", bytes, {
         headers: { "x-capscr-target": encodeURIComponent(path) },
       });
