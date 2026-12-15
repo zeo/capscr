@@ -320,14 +320,34 @@ async fn await_thumbnail(
     }
 }
 
-// Match image::imageops::thumbnail's rounded RGB averages for 8-bit images.
+trait ThumbnailChannel {
+    fn sample(self) -> u32;
+}
+
+impl ThumbnailChannel for u8 {
+    fn sample(self) -> u32 {
+        u32::from(self)
+    }
+}
+
+impl ThumbnailChannel for u16 {
+    fn sample(self) -> u32 {
+        // Match image's RGBA8 conversion before averaging, not after.
+        (u32::from(self) + 128) / 257
+    }
+}
+
+// Match image::imageops::thumbnail's rounded RGB averages on 8-bit samples.
 // Keep both f32 endpoints per block: the right edge need not be exactly
 // the next left edge. Defer empty (interpolated) or huge boxes to image.
-fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel<Subpixel = u8> + 'static>(
-    frame: &image::ImageBuffer<P, Vec<u8>>,
+fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel + 'static>(
+    frame: &image::ImageBuffer<P, Vec<P::Subpixel>>,
     width: u32,
     height: u32,
-) -> Option<image::RgbImage> {
+) -> Option<image::RgbImage>
+where
+    P::Subpixel: ThumbnailChannel,
+{
     let (w, h) = frame.dimensions();
     if CHANNELS == 0 || CHANNELS != usize::from(P::CHANNEL_COUNT) {
         return None;
@@ -362,10 +382,10 @@ fn thumbnail_packed<const CHANNELS: usize, P: image::Pixel<Subpixel = u8> + 'sta
             for src_y in rows.clone() {
                 let base = src_y * w as usize;
                 for pixel in &pixels[base + col.start..base + col.end] {
-                    sum[0] += u32::from(pixel[0]);
+                    sum[0] += pixel[0].sample();
                     if CHANNELS >= 3 {
-                        sum[1] += u32::from(pixel[1]);
-                        sum[2] += u32::from(pixel[2]);
+                        sum[1] += pixel[1].sample();
+                        sum[2] += pixel[2].sample();
                     }
                 }
             }
@@ -419,6 +439,18 @@ fn thumbnail_pixels(frame: image::DynamicImage) -> image::RgbImage {
             image::DynamicImage::ImageRgba8(rgba) if height >= 4 => {
                 thumbnail_packed::<4, _>(rgba, width, height)
             }
+            image::DynamicImage::ImageLuma16(gray) if height >= 4 => {
+                thumbnail_packed::<1, _>(gray, width, height)
+            }
+            image::DynamicImage::ImageLumaA16(gray) if height >= 4 => {
+                thumbnail_packed::<2, _>(gray, width, height)
+            }
+            image::DynamicImage::ImageRgb16(rgb) if height >= 4 => {
+                thumbnail_packed::<3, _>(rgb, width, height)
+            }
+            image::DynamicImage::ImageRgba16(rgba) if height >= 4 => {
+                thumbnail_packed::<4, _>(rgba, width, height)
+            }
             _ => None,
         };
         if let Some(small) = small {
@@ -445,11 +477,11 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
             age.hash(&mut hasher);
         }
     }
-    std::fs::create_dir_all(cache_dir)?;
     let thumb = cache_dir.join(format!("{:016x}.jpg", hasher.finish()));
     if thumb.exists() {
         return Ok(thumb);
     }
+    std::fs::create_dir_all(cache_dir)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -681,6 +713,39 @@ mod thumbnail_request_tests {
                 assert_eq!(actual.color_space(), expected.color_space());
                 assert_eq!(actual, expected);
             }
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_thumbnails_round_to_eight_bits_before_averaging() {
+        use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+        // Use every 16-bit value and uneven horizontal sampling blocks.
+        let (w, h) = (1024, 64);
+        let sample = |x: u32, y: u32| (y * w + x) as u16;
+        let gray = ImageBuffer::from_fn(w, h, |x, y| Luma([sample(x, y)]));
+        let gray_a = ImageBuffer::from_fn(w, h, |x, y| LumaA([sample(x, y), !sample(x, y)]));
+        let rgb = ImageBuffer::from_fn(w, h, |x, y| {
+            let v = sample(x, y);
+            Rgb([v, v.rotate_left(7), !v])
+        });
+        let rgba = ImageBuffer::from_fn(w, h, |x, y| {
+            let v = sample(x, y);
+            Rgba([v, v.rotate_left(7), !v, v.wrapping_mul(3)])
+        });
+
+        for mut frame in [
+            DynamicImage::ImageLuma16(gray),
+            DynamicImage::ImageLumaA16(gray_a),
+            DynamicImage::ImageRgb16(rgb),
+            DynamicImage::ImageRgba16(rgba),
+        ] {
+            frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+            let reference = image::imageops::thumbnail(&frame.to_rgba8(), 480, 30);
+            let expected = DynamicImage::ImageRgba8(reference).into_rgb8();
+            let actual = thumbnail_pixels(frame);
+            assert_eq!(actual.color_space(), expected.color_space());
+            assert_eq!(actual, expected);
         }
     }
 
