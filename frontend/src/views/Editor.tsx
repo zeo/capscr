@@ -156,7 +156,7 @@ const replaceAt = (list: Op[], index: number, op: Op) => list.map((o, i) => (i =
 export function Editor() {
   let canvasRef!: HTMLCanvasElement;
   let wrapRef!: HTMLDivElement;
-  const measureCtx = document.createElement("canvas").getContext("2d")!;
+  const measureCtx = blankCanvas(1, 1).getContext("2d")!;
   const prefs = readPrefs();
 
   const [imagePath, setImagePath] = createSignal<string | null>(null);
