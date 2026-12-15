@@ -1318,8 +1318,10 @@ pub fn test_connection_custom(uploader: &CustomUploader) -> Result<Vec<TestStep>
 }
 
 #[cfg(feature = "sftp")]
-enum SftpOp {
-    Write { path: String, data: Vec<u8> },
+enum SftpOp<'a> {
+    // run_sftp blocks until the write completes. Borrow the checked upload
+    // instead of copying up to 32 MiB for each attempt.
+    Write { path: String, data: &'a [u8] },
     Remove { path: String },
 }
 
@@ -1341,7 +1343,7 @@ pub fn upload_sftp(data: &[u8], file_name: &str, target: &SftpTarget) -> Result<
         target,
         SftpOp::Write {
             path: remote_path.clone(),
-            data: data.to_vec(),
+            data,
         },
     )?;
     Ok(UploadResult {
@@ -1381,7 +1383,7 @@ pub fn delete_sftp(target: &SftpTarget, remote: &records::RemoteRef) -> Result<(
 }
 
 #[cfg(feature = "sftp")]
-fn run_sftp(target: &SftpTarget, op: SftpOp) -> Result<()> {
+fn run_sftp(target: &SftpTarget, op: SftpOp<'_>) -> Result<()> {
     use russh::client;
     use russh::keys::HashAlg;
     use russh_sftp::client::SftpSession;
@@ -1515,7 +1517,7 @@ fn run_sftp(target: &SftpTarget, op: SftpOp) -> Result<()> {
                     .await
                     .map_err(|e| anyhow!("SFTP open '{}' for write failed: {e}", path))?;
 
-                if let Err(e) = file.write_all(&data).await {
+                if let Err(e) = file.write_all(data).await {
                     // best-effort cleanup so a partial upload doesn't leave a 0-byte
                     // or truncated file on the server.
                     let _ = file.shutdown().await;
@@ -1831,15 +1833,19 @@ pub fn delete_s3(target: &S3Target, remote: &records::RemoteRef) -> Result<()> {
     Ok(())
 }
 
-pub fn upload_s3(data: &[u8], file_name: &str, target: &S3Target) -> Result<UploadResult> {
+// Hash and send the same immutable bytes. A retry gets a fresh body but
+// shares the original allocation, just like multipart uploads.
+fn s3_payload(data: &Bytes) -> (String, reqwest::blocking::Body) {
+    (hex::encode(Sha256::digest(data)), data.clone().into())
+}
+
+pub fn upload_s3(data: &Bytes, file_name: &str, target: &S3Target) -> Result<UploadResult> {
     validate_s3_target(target)?;
     let safe = sanitize_remote_filename(file_name);
     let filename = uniquify_remote_filename(&safe);
     let request_url = s3_object_url(target, &filename)?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let payload_sha256 = hex::encode(hasher.finalize());
+    let (payload_sha256, body) = s3_payload(data);
 
     let date_utc = chrono::Utc::now();
     let date_str = date_utc.format("%Y%m%dT%H%M%SZ").to_string();
@@ -1859,7 +1865,7 @@ pub fn upload_s3(data: &[u8], file_name: &str, target: &S3Target) -> Result<Uplo
         .header("Authorization", auth_header)
         .header("x-amz-date", date_str)
         .header("x-amz-content-sha256", payload_sha256)
-        .body(data.to_vec())
+        .body(body)
         .send()
         .map_err(|e| anyhow!("S3 upload request failed: {e}"))?;
 
@@ -1911,10 +1917,10 @@ pub fn test_connection_s3(target: &S3Target) -> Result<Vec<TestStep>> {
         "Configuration parameters valid".into(),
     ));
 
-    let test_data = b"capscr connection test";
+    let test_data = Bytes::from_static(b"capscr connection test");
     let file_name = "connection_test.txt";
 
-    match upload_s3(test_data, file_name, target) {
+    match upload_s3(&test_data, file_name, target) {
         Ok(res) => {
             steps.push(TestStep::ok(
                 "upload",
@@ -2098,7 +2104,7 @@ mod tests {
             secret_access_key: "SK".into(),
             public_url_template: String::new(),
         };
-        let err = upload_s3(b"x", "f.png", &target).unwrap_err();
+        let err = upload_s3(&Bytes::from_static(b"x"), "f.png", &target).unwrap_err();
         assert!(err.to_string().contains("https"), "got: {err}");
     }
 
@@ -2113,7 +2119,7 @@ mod tests {
                 secret_access_key: "SK".into(),
                 public_url_template: String::new(),
             };
-            let error = upload_s3(b"x", "f.png", &target).expect_err(endpoint);
+            let error = upload_s3(&Bytes::from_static(b"x"), "f.png", &target).expect_err(endpoint);
             assert!(error.to_string().contains("Private IP"), "got: {error}");
         }
     }
@@ -2191,6 +2197,22 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn s3_attempts_keep_the_hashed_bytes_alive_without_copying() {
+        let payload = [0, 0xff, 13, 10, 0x80];
+        let bytes = payload.to_vec();
+        let storage = bytes.as_ptr();
+        let data = UploadData::Bytes(bytes).into_checked().unwrap();
+        let attempts = [s3_payload(&data), s3_payload(&data)];
+        drop(data);
+        for (hash, body) in attempts {
+            let sent = body.as_bytes().unwrap();
+            assert_eq!(sent.as_ptr(), storage);
+            assert_eq!(sent, payload);
+            assert_eq!(hash, hex::encode(Sha256::digest(payload)));
         }
     }
 
