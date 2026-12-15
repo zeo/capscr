@@ -109,7 +109,10 @@ png = "0.18"
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 cursor snapshot (XFixes) + pointer position. already a transitive dep
 # of arboard, so this adds no new code to the build
-x11rb = { version = "0.13", features = ["xfixes"] }
+x11rb = { version = "0.13", features = ["xfixes", "xkb"] }
+# keysym names for the x11 hotkey grabs; already a transitive dep of
+# global-hotkey and the x11 stack, so no new compiled code
+xkeysym = "0.2"
 # freedesktop Secret Service client for secret-at-rest (src/secret.rs)
 # already a transitive dep of xcap; no new compiled code
 zbus = "5"
@@ -188,6 +191,11 @@ tempfile = "3"
 # compiles hand-written WAT into wasm bytes for the plugin-runtime end-to-end
 # tests. test-only — never linked into the shipped binary.
 wat = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# XTEST drives real key presses through the x11 hotkey grabs under xvfb.
+# test-only; the shipped binary's x11rb keeps the features listed above
+x11rb = { version = "0.13", features = ["xtest"] }
 
 [profile.release]
 lto = true

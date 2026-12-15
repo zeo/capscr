@@ -811,6 +811,7 @@ dependencies = [
  "wl-clipboard-rs",
  "x11rb",
  "xcap",
+ "xkeysym",
  "zbus",
  "zip",
 ]

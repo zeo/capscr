@@ -5,6 +5,8 @@ pub mod ll_hook;
 pub mod evdev_linux;
 #[cfg(target_os = "linux")]
 pub mod portal_linux;
+#[cfg(target_os = "linux")]
+pub mod x11_grab;
 
 use anyhow::{anyhow, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -361,7 +363,7 @@ pub struct HotkeyManager {
     registered: HashMap<String, (HotKey, String, String)>,
     registration_errors: Vec<HotkeyRegistrationError>,
     #[cfg(target_os = "linux")]
-    os_manager: Option<global_hotkey::GlobalHotKeyManager>,
+    os_manager: Option<x11_grab::X11Grabs>,
     // hotkeys currently grabbed at the OS level, so a reload can ungrab them
     #[cfg(target_os = "linux")]
     os_registered: Vec<HotKey>,
@@ -565,11 +567,8 @@ impl HotkeyManager {
             }
         }
 
-        // two hard constraints gate X11 registration:
-        // - global-hotkey's X11 backend dereferences a null display whenever
-        //   XOpenDisplay fails (segfaults the process), so it must never be
-        //   constructed unless an X server actually answers — DISPLAY being
-        //   set is not enough, it can point at a dead socket
+        // keyboard grabs need an X server that actually answers — DISPLAY
+        // being set is not enough, it can point at a dead socket
         let x11_reachable = std::env::var("DISPLAY").is_ok() && x11rb::connect(None).is_ok();
         if !x11_reachable {
             let reason = "no X11 display — keyboard global hotkeys need a running X server; \
@@ -594,7 +593,7 @@ impl HotkeyManager {
             return;
         }
         if self.os_manager.is_none() {
-            match global_hotkey::GlobalHotKeyManager::new() {
+            match x11_grab::X11Grabs::connect() {
                 Ok(m) => self.os_manager = Some(m),
                 Err(e) => {
                     for (task_id, (_, hotkey_str, _)) in self.registered.drain() {
@@ -610,7 +609,7 @@ impl HotkeyManager {
         }
         let manager = self.os_manager.as_ref().unwrap();
         for hk in self.os_registered.drain(..) {
-            let _ = manager.unregister(hk);
+            manager.unregister(hk);
         }
         let mut id_map = HashMap::new();
         let mut failed: Vec<(String, String, String)> = Vec::new();
@@ -623,7 +622,7 @@ impl HotkeyManager {
                     self.os_registered.push(*hotkey);
                     id_map.insert(hotkey.id(), task_id.clone());
                 }
-                Err(e) => failed.push((task_id.clone(), hotkey_str.clone(), e.to_string())),
+                Err(e) => failed.push((task_id.clone(), hotkey_str.clone(), e)),
             }
         }
         for (task_id, hotkey, reason) in failed {

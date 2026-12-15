@@ -1125,7 +1125,7 @@ fn spawn_hotkey_thread(
             .ok();
     }
 
-    // linux dispatcher: global-hotkey (X11 grabs) delivers events on a static
+    // linux dispatcher: the X11 grab thread delivers events on a static
     // channel; route pressed events to their task with the same auto-repeat
     // dedupe the windows LL-hook dispatcher applies
     #[cfg(target_os = "linux")]
@@ -1135,15 +1135,14 @@ fn spawn_hotkey_thread(
         std::thread::Builder::new()
             .name("capscr-hotkey-dispatch".into())
             .spawn(move || {
-                use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
-                let rx = GlobalHotKeyEvent::receiver();
+                let rx = hotkeys::x11_grab::receiver();
                 let mut last_fire: std::collections::HashMap<String, std::time::Instant> =
                     std::collections::HashMap::new();
-                while let Ok(ev) = rx.recv() {
-                    if ev.state() != HotKeyState::Pressed {
+                while let Ok((id, pressed)) = rx.recv() {
+                    if !pressed {
                         continue;
                     }
-                    let Some(task_id) = hotkeys::task_for_hotkey_id(ev.id()) else {
+                    let Some(task_id) = hotkeys::task_for_hotkey_id(id) else {
                         continue;
                     };
                     let st = app_state();
