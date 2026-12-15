@@ -969,6 +969,15 @@ pub(crate) fn portal_whole_desktop() -> Result<RgbaImage> {
 fn portal_grab_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
     let full = portal::portal_screenshot()?;
     let monitors = list_monitors().unwrap_or_default();
+    portal_monitor_image(full, monitor, &monitors)
+}
+
+#[cfg(target_os = "linux")]
+fn portal_monitor_image(
+    full: RgbaImage,
+    monitor: &MonitorInfo,
+    monitors: &[MonitorInfo],
+) -> Result<RgbaImage> {
     let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
     let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
     let img_x = (monitor.x - min_x).max(0) as u32;
@@ -984,7 +993,16 @@ fn portal_grab_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
             monitor.y,
         ));
     }
-    Ok(image::imageops::crop_imm(&full, img_x, img_y, w, h).to_image())
+    // A portal grab on a single display is usually already the requested
+    // image. Reuse only tightly packed backing storage, never spare bytes.
+    if img_x == 0
+        && img_y == 0
+        && full.dimensions() == (w, h)
+        && full.as_raw().capacity() == w as usize * h as usize * 4
+    {
+        return Ok(full);
+    }
+    Ok(crop_rgba(&full, img_x, img_y, w, h))
 }
 
 // run a 4-byte-per-pixel conversion from src into dst, splitting the work
@@ -1233,6 +1251,39 @@ mod tests {
         let top = orient_captured_image(exact, 11, 7, 0, 0);
         assert_eq!(top.color_space(), expected.color_space());
         assert_eq!(top, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_monitor_reuses_exact_frames_and_clips_offset_outputs() {
+        let left = MonitorInfo {
+            id: 1,
+            name: "left".into(),
+            x: -7,
+            y: -3,
+            width: 11,
+            height: 7,
+            is_primary: true,
+        };
+        let mut frame = RgbaImage::from_fn(11, 7, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x * y) as u8])
+        });
+        frame.set_color_space(image::metadata::Cicp::DISPLAY_P3).unwrap();
+        let pixels = frame.as_raw().as_ptr();
+        let exact = portal_monitor_image(frame, &left, std::slice::from_ref(&left)).unwrap();
+        assert_eq!(exact.as_raw().as_ptr(), pixels);
+
+        let right = MonitorInfo { x: 0, y: 0, ..left.clone() };
+        let outputs = [left.clone(), right.clone()];
+        let expected = image::imageops::crop_imm(&exact, 7, 3, 4, 4).to_image();
+        let cropped = portal_monitor_image(exact, &right, &outputs).unwrap();
+        assert_eq!(cropped.color_space(), expected.color_space());
+        assert_eq!(cropped, expected);
+        assert!(portal_monitor_image(cropped, &right, &outputs).is_err());
+
+        let padded = RgbaImage::from_raw(11, 7, vec![77; 11 * 7 * 4 + 5]).unwrap();
+        let packed = portal_monitor_image(padded, &left, &outputs).unwrap();
+        assert_eq!(packed.as_raw().capacity(), 11 * 7 * 4);
     }
 
     #[cfg(target_os = "linux")]
