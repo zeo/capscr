@@ -452,8 +452,14 @@ impl ImageUploader {
         Ok(())
     }
 
-    pub fn upload(&self, image: &RgbaImage, service: &UploadService) -> Result<UploadResult> {
-        let png_data = Self::encode_png(image, MAX_UPLOAD_SIZE)?;
+    pub fn upload(
+        &self,
+        image: impl std::borrow::Borrow<RgbaImage>,
+        service: &UploadService,
+    ) -> Result<UploadResult> {
+        let png_data = Self::encode_png(image.borrow(), MAX_UPLOAD_SIZE)?;
+        // An owned capture is no longer needed while transport or retries wait.
+        drop(image);
         self.upload_raw(png_data, "image/png", "screenshot.png", service)
     }
 

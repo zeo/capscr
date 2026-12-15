@@ -1075,11 +1075,12 @@ fn run_post_action(
         Ok(())
     };
 
-    let do_upload = || -> anyhow::Result<(crate::upload::UploadResult, &'static str)> {
-        let uploader = crate::upload::shared_uploader()?;
-        let service = build_upload_service_for_target(&config, upload_target);
-        Ok((uploader.upload(&image, &service)?, service.label()))
-    };
+    let do_upload =
+        |image: Arc<RgbaImage>| -> anyhow::Result<(crate::upload::UploadResult, &'static str)> {
+            let uploader = crate::upload::shared_uploader()?;
+            let service = build_upload_service_for_target(&config, upload_target);
+            Ok((uploader.upload(image, &service)?, service.label()))
+        };
 
     match action {
         TaskPostAction::SaveFile => {
@@ -1147,8 +1148,7 @@ fn run_post_action(
         }
         TaskPostAction::Upload => {
             let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
-            let (result, destination) = do_upload()?;
-            drop(image);
+            let (result, destination) = do_upload(image)?;
             finish_upload(app, &config, &result, destination, history_path.as_deref());
             Sound::Upload.play_if_enabled(config.post_capture.play_sound);
             if config.ui.show_notifications {
