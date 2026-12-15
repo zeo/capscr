@@ -1056,11 +1056,23 @@ where
 // genuine per-pixel transparency is left untouched. mirrors the no-alpha
 // icon handling in cursor capture
 pub fn ensure_opaque_if_fully_transparent(img: &mut RgbaImage) {
-    if img.pixels().any(|p| p[3] != 0) {
+    let bytes = img.width() as usize * img.height() as usize * 4;
+    let pixels = img.as_mut()[..bytes].as_chunks_mut::<4>().0;
+    // Most captures have visible pixels at the very start.
+    if pixels.iter().take(8).any(|p| p[3] != 0) {
         return;
     }
-    for p in img.pixels_mut() {
-        p[3] = 255;
+    const ALPHA: u32 = u32::from_ne_bytes([0, 0, 0, 255]);
+    // Reducing whole words lets the compiler vectorize the search. Stop
+    // between small blocks rather than scanning past real transparency.
+    for block in pixels.chunks(256) {
+        let combined = block.iter().fold(0u32, |bits, &p| bits | u32::from_ne_bytes(p));
+        if combined & ALPHA != 0 {
+            return;
+        }
+    }
+    for pixel in pixels {
+        *pixel = (u32::from_ne_bytes(*pixel) | ALPHA).to_ne_bytes();
     }
 }
 
@@ -1470,6 +1482,25 @@ mod tests {
         ensure_opaque_if_fully_transparent(&mut img);
         assert_eq!(*img.get_pixel(0, 0), image::Rgba([10, 20, 30, 0]));
         assert_eq!(*img.get_pixel(1, 1), image::Rgba([1, 2, 3, 128]));
+    }
+
+    #[test]
+    fn alpha_check_reads_only_pixels_and_preserves_partial_blocks() {
+        let mut bytes = vec![37; 513 * 4 + 8];
+        for pixel in bytes[..513 * 4].as_chunks_mut::<4>().0 {
+            pixel[3] = 0;
+        }
+        let mut frame = RgbaImage::from_raw(513, 1, bytes).unwrap();
+        for x in [7, 8, 255, 256, 511, 512] {
+            frame.get_pixel_mut(x, 0)[3] = 1;
+            let original = frame.clone();
+            ensure_opaque_if_fully_transparent(&mut frame);
+            assert_eq!(frame.as_raw(), original.as_raw());
+            frame.get_pixel_mut(x, 0)[3] = 0;
+        }
+        ensure_opaque_if_fully_transparent(&mut frame);
+        assert!(frame.pixels().all(|p| p[3] == 255));
+        assert_eq!(&frame.as_raw()[513 * 4..], &[37; 8]);
     }
 
     #[test]
