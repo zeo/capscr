@@ -9,6 +9,13 @@ set -u
 BIN=$(readlink -f "$1"); SETTLE=${2:-20}
 HERE=$(cd "$(dirname "$0")" && pwd)
 export CAPSCR_HOME=$(mktemp -d)
+# xvfb has no StatusNotifier host, and on a tray-less desktop capscr shows the hub after 15 s
+# so it stays reachable. dismiss that banner up front to model a desktop with a tray; set
+# CAPSCR_IDLE_TRAYLESS=1 to keep the tray-less behaviour instead
+if [ -z "${CAPSCR_IDLE_TRAYLESS:-}" ]; then
+  mkdir -p "$CAPSCR_HOME/config"
+  printf '[ui]\ntray_hint_dismissed = true\n' >"$CAPSCR_HOME/config/config.toml"
+fi
 sample() {
   local pid=$1 tag=$2
   local rss anon file pss thr

@@ -61,7 +61,10 @@ fn hub_config(visible: bool) -> WindowConfig {
 }
 
 // called at start so the hub is loaded before the user opens the tray and
-// the first tray click shows it at once
+// the first tray click shows it at once. linux closes the hub instead of
+// hiding it, so a prewarmed page there was the only page alive at tray idle,
+// about 40 MB of heap until the first open, and a cold first open measured
+// no slower than a prewarmed one there
 pub fn prewarm_hub_window(app: &AppHandle) {
     let free_memory = app_state()
         .config
@@ -69,7 +72,9 @@ pub fn prewarm_hub_window(app: &AppHandle) {
         .unwrap()
         .ui
         .free_memory_when_hidden;
-    if free_memory || window_is_open(app, HUB_LABEL) {
+    if cfg!(target_os = "linux") || free_memory || window_is_open(app, HUB_LABEL) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        trim_heap_soon();
         return;
     }
     if let Some(windows) = app.windows() {
@@ -285,7 +290,7 @@ pub fn close_requested(app: &AppHandle, label: &str) -> bool {
 
 pub fn window_closed(label: &str) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    trim_heap_after_close();
+    trim_heap_soon();
     if label == EDITOR_LABEL {
         app_state()
             .editor_close_guarded
@@ -300,9 +305,11 @@ pub fn window_closed(label: &str) {
 // and ceri hands memory back only for mimalloc and windows working sets, so a
 // tray that once showed the hub, the editor or a selector kept that peak heap
 // resident. the page is freed when its engine worker thread ends, a moment
-// after the close, so the trim waits for it; closes in a burst share one trim
+// after the close, so the trim waits for it; closes in a burst share one trim.
+// startup asks for one too, for what loading config, plugins and the tray
+// left behind with no window open
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_heap_after_close() {
+fn trim_heap_soon() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SCHEDULED: AtomicBool = AtomicBool::new(false);
     if SCHEDULED.swap(true, Ordering::AcqRel) {
