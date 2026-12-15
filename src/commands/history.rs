@@ -32,9 +32,12 @@ fn scan_captures(
     'dirs: while let Some((source, root)) = remaining.next() {
         let Ok(read) = std::fs::read_dir(root) else { continue };
         for entry in read.flatten() {
-            // No shadow table is needed until a cache directory exists.
+            // No shadow table is needed until the cache has entries.
             let indexed = *index_names.get_or_insert_with(|| {
-                source != 0 || cache.is_some_and(Path::is_dir)
+                source != 0
+                    || cache.is_some_and(|p| {
+                        std::fs::read_dir(p).is_ok_and(|mut dir| dir.next().is_some())
+                    })
             });
             if source != 0 && !indexed {
                 // A cache entry appeared during the output scan. Retry
@@ -48,26 +51,37 @@ fn scan_captures(
             }
             let name = entry.file_name();
             let text = name.to_str();
-            let sidecar = text.is_some_and(|s| s.ends_with(".hdr.png"));
-            // Even excluded output files shadow cache entries. Keep HDR
-            // sidecar names from both folders until the final selection.
-            if indexed || sidecar {
-                let first = text.is_some_and(|s| filenames.insert(s.into()));
-                if source != 0 && !first {
-                    continue;
-                }
-            }
-            if sidecar || !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            if let Some(sidecar) = text.filter(|s| s.ends_with(".hdr.png")) {
+                filenames.insert(sidecar.into());
                 continue;
             }
             let Some(ext) = Path::new(&name).extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            let ext = ext.to_lowercase();
-            if !matches!(
-                ext.as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "jxl" | "mp4"
-            ) {
+            let is_gif = ext.eq_ignore_ascii_case("gif");
+            let is_mp4 = ext.eq_ignore_ascii_case("mp4");
+            if !is_gif
+                && !is_mp4
+                && !["png", "jpg", "jpeg", "webp", "bmp", "avif", "jxl"]
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            {
+                continue;
+            }
+
+            // Only output names can shadow another directory. Check before
+            // file_type: even an output folder named shot.png wins. Cache
+            // entries need only the lookup, not a second copy of every name.
+            if source != 0 {
+                if text.is_none_or(|s| filenames.contains(s)) {
+                    continue;
+                }
+            } else if indexed {
+                if let Some(text) = text {
+                    filenames.insert(text.into());
+                }
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else { continue };
@@ -83,8 +97,8 @@ fn scan_captures(
                 size_bytes: metadata.len(),
                 modified_unix,
                 sequence,
-                is_gif: ext == "gif",
-                is_mp4: ext == "mp4",
+                is_gif,
+                is_mp4,
             });
             sequence += 1;
             if candidates.len() == limit * 2 {
@@ -517,6 +531,31 @@ mod history_scan_tests {
         let rows = scan_captures(out.path(), Some(&cache), 1000);
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|row| row.is_gif && !row.has_hdr));
+    }
+
+    #[test]
+    fn cache_only_scan_keeps_mixed_case_formats_and_late_sidecars() {
+        let out = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let names = [
+            "a.PnG", "b.jPg", "c.JPeG", "d.WeBp", "e.BmP", "f.AvIF", "g.Jxl", "h.GiF", "i.Mp4",
+        ];
+        for name in names {
+            fs::write(cache.path().join(name), b"fixture").unwrap();
+        }
+        fs::write(cache.path().join("b.hdr.png"), b"hdr").unwrap();
+        fs::write(cache.path().join("not.a.PNG2"), b"ignored").unwrap();
+        fs::write(cache.path().join("notes"), b"ignored").unwrap();
+
+        let mut rows = scan_captures(out.path(), Some(cache.path()), 1000);
+        rows.sort_by(|a, b| a.filename.cmp(&b.filename));
+        assert_eq!(rows.len(), names.len());
+        for (row, name) in rows.iter().zip(names) {
+            assert_eq!(row.filename, name);
+            assert_eq!(row.has_hdr, name == "b.jPg");
+            assert_eq!(row.is_gif, name == "h.GiF");
+            assert_eq!(row.is_mp4, name == "i.Mp4");
+        }
     }
 
     #[test]
