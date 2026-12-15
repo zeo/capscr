@@ -640,10 +640,14 @@ export function Editor() {
     for (const op of list) renderOp(ctx, op);
   }
 
-  // base plus committed shapes, without selection chrome or drafts
+  // Read-only composite, without selection chrome or drafts. An unannotated
+  // canvas snapshot is already safe to encode; never paint into history.
   function bake(): HTMLCanvasElement {
+    const base = snapshot()!.base;
+    const list = ops();
+    if (!list.length && base instanceof HTMLCanvasElement) return base;
     const out = blankCanvas(size().w, size().h);
-    paint(out.getContext("2d")!, snapshot()!.base, ops());
+    paint(out.getContext("2d")!, base, list);
     return out;
   }
 
@@ -918,10 +922,12 @@ export function Editor() {
     pushOps(committedOps().filter((_, j) => j !== i));
   }
 
-  function transformBase(w: number, h: number, draw: (ctx: CanvasRenderingContext2D, src: HTMLCanvasElement) => void) {
+  function transformBase(w: number, h: number, draw: (ctx: CanvasRenderingContext2D, src: Base) => void) {
     if (!loaded() || busy() !== null) return;
     if (textEdit()) commitText();
-    const src = bake();
+    // Crop, rotate and flip can draw straight from an untouched image.
+    // Only flatten when annotations must be transformed along with it.
+    const src = ops().length ? bake() : snapshot()!.base;
     const out = blankCanvas(w, h);
     draw(out.getContext("2d")!, src);
     pushBase(out);
