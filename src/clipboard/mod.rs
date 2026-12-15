@@ -391,15 +391,33 @@ pub(crate) fn save_staged_image(
     Ok(())
 }
 
+fn write_jpeg(
+    writer: impl std::io::Write,
+    image: &RgbaImage,
+    quality: u8,
+) -> image::ImageResult<()> {
+    use image::codecs::jpeg::JpegEncoder;
+    use std::io::BufWriter;
+
+    let mut writer = BufWriter::new(writer);
+    JpegEncoder::new_with_quality(&mut writer, quality).encode_image(image)?;
+    // BufWriter's Drop cannot report a failed write of the final bytes.
+    if let Err(error) = writer.into_inner() {
+        let (error, writer) = error.into_parts();
+        // Return the first failure without retrying pending bytes on Drop.
+        let _ = writer.into_parts();
+        return Err(image::ImageError::IoError(error));
+    }
+    Ok(())
+}
+
 pub fn save_image<P: AsRef<Path>>(
     image: &RgbaImage,
     path: P,
     format: crate::config::ImageFormat,
     quality: u8,
 ) -> Result<()> {
-    use image::codecs::jpeg::JpegEncoder;
     use std::fs::OpenOptions;
-    use std::io::BufWriter;
 
     let path = path.as_ref();
     prepare_image_save(image, path)?;
@@ -415,10 +433,9 @@ pub fn save_image<P: AsRef<Path>>(
                 .create(true)
                 .truncate(true)
                 .open(path)?;
-            let writer = BufWriter::new(file);
             // The encoder reads RGB from each RGBA block, ignoring alpha.
             // Avoid staging a second full-frame buffer (24.9 MB at 4K).
-            JpegEncoder::new_with_quality(writer, quality).encode_image(image)?;
+            write_jpeg(file, image, quality)?;
         }
         crate::config::ImageFormat::Gif => {
             image.save(path)?;
@@ -528,6 +545,42 @@ mod tests {
             save_image(&image, &path, ImageFormat::Jpeg, quality).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), reference);
         }
+    }
+
+    #[test]
+    fn jpeg_propagates_final_buffer_write_failure_without_retry() {
+        use std::io::{self, Write};
+
+        struct FailOnce(usize);
+        impl Write for FailOnce {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                if self.0 == 1 {
+                    Err(io::Error::from(io::ErrorKind::StorageFull))
+                } else {
+                    Ok(data.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // This JPEG fits in the default buffer: the first actual write
+        // happens at finalization, not during encode_image.
+        let image = RgbaImage::from_pixel(3, 5, image::Rgba([1, 2, 3, 4]));
+        let mut reference = Vec::new();
+        write_jpeg(&mut reference, &image, 90).unwrap();
+        assert!(!reference.is_empty());
+        assert!(reference.len() < std::io::BufWriter::new(io::sink()).capacity());
+
+        let mut output = FailOnce(0);
+        let error = write_jpeg(&mut output, &image, 90).unwrap_err();
+        assert!(
+            matches!(error, image::ImageError::IoError(e) if e.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(output.0, 1);
     }
 
     #[test]
