@@ -4,6 +4,24 @@ import { listen } from "./host";
 
 export type CaptureHistory = ReturnType<typeof createCaptureHistory>;
 
+// A save delivers a fresh snapshot, not fresh files for every slot. Solid's
+// <For> uses object identity, so preserve unchanged local image tiles. Videos
+// and upload actions have independent state; always take their latest rows.
+function reuseLocalImages(previous: HistoryEntry[] | undefined, next: HistoryEntry[]) {
+  if (!previous?.length || !next.length) return next;
+  const byPath = new Map<string, HistoryEntry>();
+  for (const row of previous) {
+    if (!row.is_mp4 && !row.uploads?.length) byPath.set(row.path, row);
+  }
+  return next.map((row) => {
+    const old = byPath.get(row.path);
+    if (!old || row.is_mp4 || row.uploads?.length) return row;
+    return old.filename === row.filename && old.size_bytes === row.size_bytes &&
+      old.modified_unix === row.modified_unix && old.has_hdr === row.has_hdr &&
+      old.is_gif === row.is_gif ? old : row;
+  });
+}
+
 // The status bar and the grid read the same snapshot. Listing the directory
 // twice would also keep up to 1,000 duplicate entries in the hidden hub.
 export function createCaptureHistory(isOpen: () => boolean, report: (message: string) => void) {
@@ -16,7 +34,7 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
   let revision = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const refetch = async () => {
+  const refresh = async (fromSave: boolean) => {
     if (disposed) return;
     clearTimeout(timer);
     timer = undefined;
@@ -43,10 +61,14 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
     batch(() => {
       setLatest(newest);
       setFailed(error);
-      setEntries(open() ? rows : undefined);
+      const snapshot = open() ? rows : undefined;
+      setEntries((previous) => fromSave && snapshot ? reuseLocalImages(previous, snapshot) : snapshot);
       setLoading(false);
     });
   };
+  // Explicit reload must also retry previously failed thumbnails.
+  const refetch = () => refresh(false);
+  const afterSave = () => refresh(true);
   void refetch();
 
   // Keep just the newest entry on other tabs. Revisit the filesystem
@@ -60,11 +82,11 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
   const unlisten = listen("capscr://capture-saved", () => {
     if (disposed) return;
     if (timer === undefined) {
-      void refetch();
+      void afterSave();
       timer = setTimeout(() => { timer = undefined; }, 250);
     } else {
       clearTimeout(timer);
-      timer = setTimeout(refetch, 250);
+      timer = setTimeout(afterSave, 250);
     }
   }).catch((error) => {
     if (!disposed) report("history listener failed: " + error);

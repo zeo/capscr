@@ -159,6 +159,49 @@ describe("hub capture history", () => {
     expect(list).toHaveBeenCalledTimes(4);
   });
 
+  it("keeps unchanged image identities across saves, not manual retries", async () => {
+    const images = (...names: string[]) => files(...names).map(row => ({
+      ...row, size_bytes: 10, modified_unix: 123, is_gif: false, is_mp4: false, has_hdr: false, uploads: [],
+    }));
+    const first = images("a", "b", "c");
+    list.mockResolvedValueOnce(first);
+    const { entries, refetch } = mount();
+    await settle();
+    const next = images("new", "c", "a");
+    list.mockResolvedValue(next);
+    saved();
+    await settle();
+    expect(entries()).toEqual(next);
+    expect(entries()![1]).toBe(first[2]);
+    expect(entries()![2]).toBe(first[0]);
+    expect(next[1]).not.toBe(first[2]);
+    await refetch();
+    expect(entries()![1]).toBe(next[1]);
+  });
+
+  it("never reuses overwritten, reclassified, uploaded or video rows", async () => {
+    const original = files("size", "mtime", "hdr", "gif", "same", "other", "link", "gone", "video");
+    const link = { url: "fixture", uploaded_unix: 123, destination: "local", deletable: false };
+    original[7].uploads = [link];
+    original[8].is_mp4 = true;
+    const fresh = original.map(row => ({ ...row }));
+    fresh[0].size_bytes = 99;
+    fresh[1].modified_unix = 456;
+    fresh[2].has_hdr = true;
+    fresh[3].is_gif = true;
+    fresh[4].path = "/other/same";
+    fresh[5].filename = "renamed";
+    fresh[6].uploads = [link];
+    fresh[7].uploads = [];
+    list.mockResolvedValueOnce(original).mockResolvedValue(fresh);
+    const { entries } = mount();
+    await settle();
+    saved();
+    saved();
+    await vi.advanceTimersByTimeAsync(250);
+    fresh.forEach((row, i) => expect(entries()![i]).toBe(row));
+  });
+
   it("does not restore old rows after a delete or on switching away mid-scan", async () => {
     let finish!: (rows: HistoryEntry[]) => void;
     list.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
