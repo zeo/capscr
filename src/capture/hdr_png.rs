@@ -16,7 +16,7 @@
 use anyhow::{anyhow, Result};
 use png::chunk::ChunkType;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use super::hdr::HdrFormat;
@@ -105,30 +105,36 @@ fn packed_hdr10_words(bitmap: &HdrBitmap) -> Result<impl Iterator<Item = u32> + 
 }
 
 fn encode_hdr10_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
-    let words = packed_hdr10_words(bitmap)?;
+    // BT.2020 (9), PQ (16), identity matrix (0), full range (1).
+    write_hdr10_rows(path, bitmap, [9, 16, 0, 1], unpack_rgb10a2)
+}
 
+fn write_hdr10_rows(
+    path: &Path,
+    bitmap: &HdrBitmap,
+    cicp: [u8; 4],
+    expand: impl Fn(u32) -> [u16; 4],
+) -> Result<()> {
+    let mut words = packed_hdr10_words(bitmap)?;
     let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
-
-    let mut enc = png::Encoder::new(&mut w, bitmap.width, bitmap.height);
+    let mut enc = png::Encoder::new(BufWriter::new(file), bitmap.width, bitmap.height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Sixteen);
     let mut writer = enc.write_header()?;
-
-    // cICP chunk: colour-primaries = 9 (BT.2020), transfer = 16 (PQ),
-    // matrix = 0 (identity for RGB), full-range = 1.
-    // PNG-3 §11.3.3.4 / H.273 codepoints.
-    let cicp: [u8; 4] = [9, 16, 0, 1];
     writer.write_chunk(ChunkType(*b"cICP"), &cicp)?;
 
-    // PNG wants 16-bit channels big-endian; widen each packed word in place
-    let mut be_data = Vec::with_capacity(bitmap.pixel_count() as usize * 8);
-    for word in words {
-        for channel in unpack_rgb10a2(word) {
-            be_data.extend_from_slice(&channel.to_be_bytes());
+    // Stream big-endian RGBA16 rows instead of retaining the expanded
+    // image (66 MB at 4K) and the compressed payload at the same time.
+    let chunk_size = (bitmap.pixel_count() * 8).clamp(4 * 1024, 64 * 1024) as usize;
+    let mut stream = writer.stream_writer_with_size(chunk_size)?;
+    let mut row = vec![[0u8; 2]; bitmap.width as usize * 4];
+    for _ in 0..bitmap.height {
+        for (pixel, word) in row.as_chunks_mut::<4>().0.iter_mut().zip(&mut words) {
+            *pixel = expand(word).map(u16::to_be_bytes);
         }
+        stream.write_all(row.as_flattened())?;
     }
-    writer.write_image_data(&be_data)?;
+    stream.finish()?;
     writer.finish()?;
     Ok(())
 }
@@ -142,8 +148,6 @@ fn encode_hdr10_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
 //   3. HLG OETF: encode linear E -> non-linear E' per BT.2100 / ARIB STD-B67
 //   4. quantise back to u16, write 16-bit RGBA PNG, attach cICP 9/18/0/1
 fn encode_hdr10_as_hlg_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
-    let words = packed_hdr10_words(bitmap)?;
-
     // HDR10 has exactly 1024 channel codes. Widen each code with the same
     // bit replication as the PQ writer before applying the transfer function.
     let pq_to_hlg: [u16; 1024] = std::array::from_fn(|level| {
@@ -158,29 +162,11 @@ fn encode_hdr10_as_hlg_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
         (hlg_norm * 65535.0).round().clamp(0.0, 65535.0) as u16
     });
 
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
-
-    let mut enc = png::Encoder::new(&mut w, bitmap.width, bitmap.height);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Sixteen);
-    let mut writer = enc.write_header()?;
-
-    // cICP: BT.2020 (9), HLG / ARIB STD-B67 (18), identity matrix (0), full range (1)
-    let cicp: [u8; 4] = [9, 18, 0, 1];
-    writer.write_chunk(ChunkType(*b"cICP"), &cicp)?;
-
-    let mut out = Vec::with_capacity(bitmap.pixel_count() as usize * 8);
-    for word in words {
+    // BT.2020 (9), HLG / ARIB STD-B67 (18), identity matrix (0), full range (1).
+    write_hdr10_rows(path, bitmap, [9, 18, 0, 1], |word| {
         let [r, g, b] = [0, 10, 20].map(|shift| pq_to_hlg[((word >> shift) & 0x3ff) as usize]);
-        let a = unpack_rgb10a2(word)[3];
-        for channel in [r, g, b, a] {
-            out.extend_from_slice(&channel.to_be_bytes());
-        }
-    }
-    writer.write_image_data(&out)?;
-    writer.finish()?;
-    Ok(())
+        [r, g, b, unpack_rgb10a2(word)[3]]
+    })
 }
 
 // SMPTE ST 2084 / BT.2100 PQ EOTF (decode). takes a normalised 0..1 input
@@ -317,6 +303,49 @@ mod tests {
         assert_eq!(info.0, [9, 16, 0, 1]);
         assert!(info.is_hdr());
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn pq_stream_preserves_rows_and_alpha_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.png");
+        let (width, height) = (257, 129);
+        // Uneven row width and varying channels span multiple IDAT chunks.
+        let word = |i: u32| i.wrapping_mul(0x9E37_79B9).rotate_left(i % 32);
+        let mut data: Vec<u8> = (0..width * height)
+            .flat_map(|i| word(i).to_le_bytes())
+            .collect();
+        data.extend_from_slice(b"trailing bytes");
+        let bitmap = HdrBitmap {
+            width,
+            height,
+            format: HdrFormat::Hdr10,
+            data,
+        };
+        encode_hdr_png(&path, &bitmap, HdrTransfer::Pq).unwrap();
+
+        let decoded = image::open(&path).unwrap().into_rgba16();
+        assert_eq!(decoded.dimensions(), (width, height));
+        for (i, pixel) in decoded.pixels().enumerate() {
+            assert_eq!(pixel.0, unpack_rgb10a2(word(i as u32)));
+        }
+    }
+
+    #[test]
+    fn incomplete_rows_are_rejected_before_opening_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.png");
+        std::fs::write(&path, b"existing").unwrap();
+        let bitmap = HdrBitmap {
+            width: 3,
+            height: 2,
+            format: HdrFormat::Hdr10,
+            data: vec![0; 23],
+        };
+        for transfer in [HdrTransfer::Pq, HdrTransfer::Hlg] {
+            assert!(encode_hdr_png(&path, &bitmap, transfer).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        }
     }
 
     #[test]
