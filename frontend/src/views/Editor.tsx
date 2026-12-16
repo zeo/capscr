@@ -1261,7 +1261,7 @@ export function Editor() {
     setStatus({ tone: "", msg: "copying..." });
     try {
       // clipboard always wants PNG, which the Rust ClipboardManager decodes
-      await invoke<void>("copy_edited_image_to_clipboard", await exportBytes("image/png"));
+      await invoke<void>("copy_edited_image_to_clipboard", await exportBytes("image/png", true));
       setStatus({ tone: "ok", msg: "copied to clipboard." });
     } catch (e) {
       setStatus({ tone: "err", msg: `copy failed: ${e}` });
