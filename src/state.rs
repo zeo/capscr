@@ -234,6 +234,8 @@ impl AppState {
         *self.plugin_load_errors.lock().unwrap() = errors;
         *self.plugin_manager.write().unwrap() = pm;
         self.plugins_ready.signal();
+        // cranelift's compile scratch is freed by now, but glibc keeps it mapped
+        crate::heap::trim_soon();
     }
 
     /// block up to `max` for the background plugin load to finish so a capture
