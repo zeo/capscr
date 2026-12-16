@@ -882,11 +882,31 @@ export function Editor() {
     ctx.restore();
   }
 
+  function commitEdit(previous: hist.History<Base>, next: hist.History<Base>) {
+    setHistory(next);
+    // Only branching after Undo or hitting the bitmap cap can discard a base.
+    // An in-flight export may still be encoding an older canvas.
+    if (busy() !== null || (!hist.canRedo(previous) && previous.states[0] === next.states[0])) return;
+    const retired = new Set<Base>();
+    for (const { base } of previous.states) retired.add(base);
+    // Several annotation snapshots may share one transform's bitmap.
+    for (const { base } of next.states) retired.delete(base);
+    for (const base of retired) {
+      if (base instanceof HTMLCanvasElement && base.width !== 0) {
+        try {
+          base.width = 0;
+        } catch {
+          // Reclaiming a discarded bitmap must not block editing.
+        }
+      }
+    }
+  }
+
   function pushOps(list: Op[]) {
     const h = history();
     setLiveOps(null);
     if (!h || list === hist.current(h).ops) return;
-    setHistory(hist.pushOps(h, list));
+    commitEdit(h, hist.pushOps(h, list));
   }
 
   function pushBase(base: Base) {
@@ -894,7 +914,7 @@ export function Editor() {
     if (!h) return;
     setLiveOps(null);
     setSelected(null);
-    setHistory(hist.push(h, { base, ops: [] }));
+    commitEdit(h, hist.push(h, { base, ops: [] }));
   }
 
   function stepHistory(dir: 1 | -1) {
