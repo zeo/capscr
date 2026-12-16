@@ -231,7 +231,22 @@ export function Editor() {
   );
 
   const resetSession = () => {
+    // An in-flight export can still be encoding a canvas from this history.
+    const retired = busy() === null ? history() : null;
     setHistory(null);
+    if (retired) {
+      // A pending repaint may still reference the discarded transform.
+      cancelAnimationFrame(frame);
+      for (const { base } of retired.states) {
+        if (base instanceof HTMLCanvasElement && base.width !== 0) {
+          try {
+            base.width = 0;
+          } catch {
+            // Reclaiming a discarded bitmap must not block opening a capture.
+          }
+        }
+      }
+    }
     setLiveOps(null);
     setSelected(null);
     setDraft(null);
