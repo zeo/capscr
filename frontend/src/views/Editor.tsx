@@ -1278,7 +1278,7 @@ export function Editor() {
     try {
       const result = await invoke<{ url: string; delete_url: string | null }>(
         "upload_edited_image",
-        await exportBytes("image/png"),
+        await exportBytes("image/png", true),
       );
       setStatus({ tone: "ok", msg: result.url });
     } catch (e) {
