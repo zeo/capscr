@@ -38,8 +38,10 @@ crossbeam-channel = "0.5"
 # portal/pipewire); every accessor returns XCapResult from this version on
 xcap = "0.9"
 
-# image processing and formats, with the ones capscr itself encodes and decodes
-image = { version = "0.25", features = ["png", "jpeg", "gif", "webp", "bmp", "avif"] }
+# image processing with only the formats capscr itself encodes and decodes; image's
+# defaults add exr, tiff, qoi, tga, dds, hdr, pnm, ico and farbfeld decoders that no
+# capscr path reads. rayon keeps the avif encoder threaded
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "avif", "rayon"] }
 
 # gif encoding. 0.14 matches the version image already pulls in via its gif
 # feature, so the two collapse to one crate instead of compiling 0.13 and 0.14

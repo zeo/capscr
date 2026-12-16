@@ -851,6 +851,33 @@ mod thumbnail_request_tests {
     use super::*;
 
     #[test]
+    fn image_decodes_the_formats_capscr_writes_and_builds_no_other_decoders() {
+        use image::ImageFormat::*;
+        let frame = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            5,
+            3,
+            image::Rgba([200, 40, 90, 255]),
+        ));
+        for format in [Png, Jpeg, Gif, WebP, Bmp] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            let encodable = if format == Jpeg {
+                image::DynamicImage::ImageRgb8(frame.to_rgb8())
+            } else {
+                frame.clone()
+            };
+            encodable.write_to(&mut bytes, format).unwrap();
+            let decoded = image::load_from_memory(bytes.get_ref()).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (5, 3), "{format:?}");
+        }
+        for format in [Tiff, OpenExr, Qoi, Tga, Dds, Hdr, Pnm, Ico, Farbfeld] {
+            assert!(
+                !format.reading_enabled(),
+                "{format:?} decoder is compiled in"
+            );
+        }
+    }
+
+    #[test]
     fn rgb_thumbnail_matches_rgba_sampler_before_jpeg_encoding() {
         // For 483 -> 480, column 159 ends at 162 but column 160 starts
         // at 161. Reusing the previous endpoint would change the result.
