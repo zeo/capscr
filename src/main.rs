@@ -36,6 +36,9 @@ use state::{app_state, HotkeyCommand};
 pub(crate) const APP_ID: &str = "io.rot.capscr";
 // where `npm run dev` serves the pages a debug build loads
 const DEV_URL: &str = "http://localhost:1420";
+// icon.png box-scaled to 256 px, the largest size ceri draws; ceri decodes, scales and
+// re-encodes any icon over 64 KiB on every start, about 5 MB of heap and a full PNG round trip
+const APP_ICON: &[u8] = include_bytes!("../icons/icon-256.png");
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -135,7 +138,7 @@ fn main() {
         .identifier(APP_ID)
         .name("capscr")
         .version(env!("CARGO_PKG_VERSION"))
-        .icon(include_bytes!("../icons/icon.png"))
+        .icon(APP_ICON)
         .assets(ceri::embedded_assets!())
         // a debug build loads the pages from the vite dev server
         .dev_url(DEV_URL)
@@ -1457,6 +1460,15 @@ mod tests {
                 .chain(args.iter().copied())
                 .map(String::from),
         )
+    }
+
+    #[test]
+    fn app_icon_is_small_enough_to_skip_ceri_rescaling() {
+        assert!(APP_ICON.len() <= 64 * 1024, "{} bytes", APP_ICON.len());
+        assert_eq!(&APP_ICON[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&APP_ICON[12..16], b"IHDR");
+        let side = |at: usize| u32::from_be_bytes(APP_ICON[at..at + 4].try_into().unwrap());
+        assert_eq!((side(16), side(20)), (256, 256));
     }
 
     #[test]

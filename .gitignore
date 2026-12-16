@@ -13,6 +13,7 @@ build-*.log
 !/icons/icon-master.png
 !/icons/icon.ico
 !/icons/icon.png
+!/icons/icon-256.png
 !/icons/icon.icns
 !/icons/installer-header.bmp
 !/icons/installer-sidebar.bmp
