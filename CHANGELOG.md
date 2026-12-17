@@ -2,7 +2,7 @@
 
 format follows [keep-a-changelog](https://keepachangelog.com/en/1.1.0/) loosely. dates are release-tag dates.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-17
 
 ### fixed
 - trimming an mp4 in history keeps system audio and microphone narration in both precise and fast mode
@@ -11,6 +11,9 @@ format follows [keep-a-changelog](https://keepachangelog.com/en/1.1.0/) loosely.
 
 ### changed
 - windows crate 0.62
+- the desktop host runs on ceri instead of tauri, on windows and linux: windows, tray, commands, events, dialogs and the single-instance check. linux overlays no longer need gtk
+- captures, the editor, history thumbnails, gif recording and uploads release their pixel buffers as soon as they are done and copy rows in place instead of whole frames
+- plugins are compiled once and mapped from a cache on later starts
 - linux: the tray idles at about a third of the memory it used and no longer wakes 20 times a second on x11. hotkeys wait on the x server instead of polling it, the hub page isn't built until it's first opened, and memory a closed window freed goes back to the system
 - linux: memory an image save, recording, upload or capture freed goes back to the system once it ends; one jxl capture left about 75 MB resident at tray idle, now about 13 MB
 
