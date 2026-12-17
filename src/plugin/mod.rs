@@ -126,6 +126,8 @@ pub struct PluginManager {
     host: Option<wasm::SharedWasmHost>,
     #[cfg(feature = "plugin-runtime")]
     loaded: Vec<wasm::WasmPlugin>,
+    #[cfg(feature = "plugin-runtime")]
+    module_cache: Option<PathBuf>,
 }
 
 impl PluginManager {
@@ -136,6 +138,8 @@ impl PluginManager {
             host: None,
             #[cfg(feature = "plugin-runtime")]
             loaded: Vec::new(),
+            #[cfg(feature = "plugin-runtime")]
+            module_cache: crate::commands::app_cache_dir().map(|dir| dir.join("plugin-modules")),
         }
     }
 
@@ -143,6 +147,15 @@ impl PluginManager {
     /// `plugin-runtime` feature) instantiate WASM plugins. Returns a list
     /// of human-readable load errors so the caller can surface them.
     pub fn load_all(&mut self) -> Vec<String> {
+        let errors = self.load_dir();
+        #[cfg(feature = "plugin-runtime")]
+        if let Some(cache) = &self.module_cache {
+            wasm::prune_module_cache(cache, &self.loaded);
+        }
+        errors
+    }
+
+    fn load_dir(&mut self) -> Vec<String> {
         let dir = match &self.plugins_dir {
             Some(d) => d.clone(),
             None => return Vec::new(),
@@ -207,7 +220,7 @@ impl PluginManager {
         let host = match &self.host {
             Some(h) => h.clone(),
             None => {
-                let h = std::sync::Arc::new(wasm::WasmHost::new()?);
+                let h = std::sync::Arc::new(wasm::WasmHost::new(self.module_cache.clone())?);
                 self.host = Some(h.clone());
                 h
             }
@@ -335,6 +348,7 @@ mod tests {
     fn manager_for(dir: &Path) -> PluginManager {
         let mut pm = PluginManager::new();
         pm.plugins_dir = Some(dir.to_path_buf());
+        pm.module_cache = None;
         assert!(pm.load_all().is_empty());
         pm
     }

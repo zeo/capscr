@@ -24,7 +24,7 @@ use super::{CaptureType, MAX_CONFIG_BYTES};
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use wasmtime::{AsContextMut, Caller, Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
@@ -54,6 +54,8 @@ pub struct WasmPlugin {
     pub payload: PayloadFormat,
     /// upload:delete_url, which lets json upload payloads carry the delete link
     pub upload_delete_url: bool,
+    /// the module cache file this plugin's code is mapped from
+    pub cached_module: Option<String>,
 }
 
 /// outcome of an on_capture hook, consumed by PluginManager::dispatch
@@ -174,6 +176,9 @@ const FETCH_BLOCKED_PORTS: &[u16] = &[0, 22, 23, 25, 110, 143, 445, 3306, 3389, 
 pub struct WasmHost {
     epochs: EpochClock,
     engine: Engine,
+    module_cache: Option<PathBuf>,
+    /// the engine's compilation settings, hashed into every cache file name
+    settings_hash: u64,
 }
 
 /// fuel budget per hook call (~10ms of cranelift-compiled code on commodity
@@ -188,7 +193,7 @@ fn deadline_ticks(runtime: &RuntimeSpec) -> u64 {
 }
 
 impl WasmHost {
-    pub fn new() -> Result<Self> {
+    pub fn new(module_cache: Option<PathBuf>) -> Result<Self> {
         let mut cfg = wasmtime::Config::new();
         // fuel + epoch interruption together bound the time a malicious or
         // buggy plugin can spend in a single hook call. fuel catches tight
@@ -202,6 +207,12 @@ impl WasmHost {
         // (removed-in-v43) wasm_threads / wasm_reference_types setters
 
         let engine = Engine::new(&cfg).map_err(|e| anyhow!("wasmtime engine init: {e}"))?;
+        let settings_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            engine.precompile_compatibility_hash().hash(&mut hasher);
+            hasher.finish()
+        };
 
         let engine_weak = engine.weak();
         let epochs = EpochClock::start(move || {
@@ -209,7 +220,57 @@ impl WasmHost {
                 engine.increment_epoch();
             }
         })?;
-        Ok(Self { engine, epochs })
+        Ok(Self {
+            engine,
+            epochs,
+            module_cache,
+            settings_hash,
+        })
+    }
+
+    // cranelift spends about 0.7 s of cpu on a 340 KB module, and 7 s with a 155 MB
+    // heap peak on a 3.4 MB one, at every launch, and leaves the code in anonymous
+    // memory. the first launch keeps the compiled code in the module cache, keyed by
+    // the wasm bytes and the engine settings, and later launches map it from there:
+    // no compile, and the code pages stay clean and file-backed, read in as hooks run
+    fn module(&self, wasm_path: &Path) -> Result<(Module, Option<String>)> {
+        let wasm = std::fs::read(wasm_path)
+            .map_err(|e| anyhow!("reading {}: {e}", wasm_path.display()))?;
+        let compile = || {
+            Module::new(&self.engine, &wasm)
+                .map_err(|e| anyhow!("compiling {}: {e}", wasm_path.display()))
+        };
+        let Some(cache) = &self.module_cache else {
+            return Ok((compile()?, None));
+        };
+        let name = {
+            use sha2::{Digest, Sha256};
+            let key = Sha256::new()
+                .chain_update(self.settings_hash.to_le_bytes())
+                .chain_update(&wasm)
+                .finalize();
+            format!("{}.cwasm", hex::encode(key))
+        };
+        let path = cache.join(&name);
+        if !path.is_file() {
+            let module = compile()?;
+            if let Err(e) = store_module(&module, &path) {
+                tracing::warn!("caching {}: {e}", wasm_path.display());
+                return Ok((module, None));
+            }
+        }
+        // safety: only store_module writes this folder, and it renames a complete,
+        // synced serialization into place under a name no other file ever takes, so
+        // the mapped file never changes; wasmtime still checks its version and engine
+        // settings before using it
+        match unsafe { Module::deserialize_file(&self.engine, &path) } {
+            Ok(module) => Ok((module, Some(name))),
+            Err(e) => {
+                tracing::warn!("dropping cached {}: {e:#}", path.display());
+                let _ = std::fs::remove_file(&path);
+                Ok((compile()?, None))
+            }
+        }
     }
 
     pub fn load(&self, plugin_dir: &Path, manifest: &PluginManifest) -> Result<WasmPlugin> {
@@ -217,9 +278,7 @@ impl WasmHost {
             .runtime
             .as_ref()
             .ok_or_else(|| anyhow!("plugin has no [runtime] section"))?;
-        let wasm_path = plugin_dir.join(&runtime.file);
-        let module = Module::from_file(&self.engine, &wasm_path)
-            .map_err(|e| anyhow!("compiling {}: {e}", wasm_path.display()))?;
+        let (module, cached_module) = self.module(&plugin_dir.join(&runtime.file))?;
 
         let deadline_ticks = deadline_ticks(runtime);
 
@@ -596,7 +655,43 @@ impl WasmHost {
             image_modify,
             payload: manifest.plugin.payload,
             upload_delete_url: upload_grant("delete_url"),
+            cached_module,
         })
+    }
+}
+
+fn store_module(module: &Module, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let bytes = module.serialize().map_err(|e| anyhow!("{e}"))?;
+    let dir = path.parent().ok_or_else(|| anyhow!("no cache folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let staging = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let written = std::fs::File::create(&staging)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&staging, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    Ok(written?)
+}
+
+/// delete every cached module no loaded plugin maps, left by updated, removed or
+/// disabled plugins and by earlier engine settings
+pub fn prune_module_cache(cache: &Path, loaded: &[WasmPlugin]) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let kept = loaded
+            .iter()
+            .any(|plugin| plugin.cached_module.as_deref() == name.to_str());
+        if !kept && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1216,9 +1311,20 @@ mod tests {
 
     fn load_hooked(
         wat_src: &str,
-        (hook, export): (&str, &str),
+        hook: (&str, &str),
         caps: HashMap<String, Vec<String>>,
     ) -> (tempfile::TempDir, WasmPlugin) {
+        let (dir, manifest) = stage_plugin(wat_src, hook, caps);
+        let host = WasmHost::new(None).expect("host");
+        let plugin = host.load(dir.path(), &manifest).expect("load");
+        (dir, plugin)
+    }
+
+    fn stage_plugin(
+        wat_src: &str,
+        (hook, export): (&str, &str),
+        caps: HashMap<String, Vec<String>>,
+    ) -> (tempfile::TempDir, PluginManifest) {
         let wasm = wat::parse_str(wat_src).expect("wat should compile to wasm");
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("plugin.wasm"), &wasm).expect("write wasm");
@@ -1244,9 +1350,51 @@ mod tests {
             enabled: true,
             settings: Vec::new(),
         };
-        let host = WasmHost::new().expect("host");
-        let plugin = host.load(dir.path(), &manifest).expect("load");
-        (dir, plugin)
+        (dir, manifest)
+    }
+
+    #[test]
+    fn module_cache_maps_later_loads_and_prunes_the_rest() {
+        let cache = tempfile::tempdir().expect("cache");
+        let (dir, manifest) = stage_plugin(
+            ECHO_WAT,
+            ("on_capture_saved", "capscr_on_capture_saved"),
+            HashMap::new(),
+        );
+        std::fs::write(cache.path().join("stale.cwasm"), b"old").expect("stale entry");
+        let host = WasmHost::new(Some(cache.path().to_path_buf())).expect("host");
+        let first = host.load(dir.path(), &manifest).expect("first load");
+        let name = first
+            .cached_module
+            .clone()
+            .expect("first load stores the module");
+        let stored = std::fs::read(cache.path().join(&name)).expect("cache entry");
+
+        let second = host.load(dir.path(), &manifest).expect("cached load");
+        assert_eq!(second.cached_module.as_deref(), Some(name.as_str()));
+        assert_eq!(std::fs::read(cache.path().join(&name)).unwrap(), stored);
+        second
+            .call_hook("on_capture_saved", "hello")
+            .expect("hook runs from the mapped module");
+        let guard = second.store.lock().unwrap();
+        assert_eq!(&second.memory.data(&*guard)[2048..2053], b"hello");
+        drop(guard);
+
+        prune_module_cache(cache.path(), std::slice::from_ref(&second));
+        let left: Vec<_> = std::fs::read_dir(cache.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, std::slice::from_ref(&name));
+
+        drop((first, second));
+        let entry = cache.path().join(&name);
+        std::fs::write(&entry, b"not a module").expect("damaged entry");
+        let rebuilt = host
+            .load(dir.path(), &manifest)
+            .expect("load past a damaged entry");
+        assert!(rebuilt.cached_module.is_none());
+        assert!(!entry.exists());
     }
 
     // a bump-free allocator that always hands back offset 1024, a hook that
@@ -1728,7 +1876,7 @@ mod tests {
             enabled: true,
             settings: Vec::new(),
         };
-        let host = WasmHost::new().expect("host");
+        let host = WasmHost::new(None).expect("host");
         let plugin = host.load(dir.path(), &manifest).expect("load");
         plugin
             .call_hook("on_capture_saved", "x")
@@ -1781,7 +1929,7 @@ mod tests {
             enabled: true,
             settings: Vec::new(),
         };
-        let host = WasmHost::new().expect("host");
+        let host = WasmHost::new(None).expect("host");
         let plugin = host.load(dir.path(), &manifest).expect("load");
         plugin
             .call_hook("on_capture_saved", "x")
