@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ vars.ROT_INSTALLER_REPOSITORY }}
-          ref: 8cf187b574ae32df0ca404aff673465f47f6c179
+          ref: 1a19691e3e39392e8a9e0998c3432a229f696a9b
           path: .rot-installer
           ssh-key: ${{ secrets.ROT_INSTALLER_DEPLOY_KEY }}
           persist-credentials: false
@@ -344,7 +344,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ vars.ROT_INSTALLER_REPOSITORY }}
-          ref: 8cf187b574ae32df0ca404aff673465f47f6c179
+          ref: 1a19691e3e39392e8a9e0998c3432a229f696a9b
           path: .rot-installer
           ssh-key: ${{ secrets.ROT_INSTALLER_DEPLOY_KEY }}
           persist-credentials: false
