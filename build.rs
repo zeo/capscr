@@ -6,12 +6,14 @@ fn main() {
         icon: Some(Path::new("icons/icon.ico")),
         ..Default::default()
     });
-    // pack the pie's relative relocations as DT_RELR: as .rela.dyn they take 24 bytes each,
-    // about 1.4 MB that ld.so reads on every launch. glibc loads RELR from 2.36 and the linker
-    // adds a GLIBC_ABI_DT_RELR version need, so an older loader refuses the binary outright;
-    // the shipped linux build already needs glibc 2.39
+    // link a fixed-address executable: as a pie, ld.so rebases about 57,800 pointers in
+    // .data.rel.ro (panic locations, vtables, string tables) at every launch, which turns that
+    // whole 1 MiB section into private memory for the life of the process. at a fixed address
+    // the linker writes the final pointers and the section stays clean, shared file pages.
+    // the cost is the executable image's own aslr; libraries, heap, stacks and wasm code
+    // stay randomized
     let target = |key: &str| std::env::var(key).unwrap_or_default();
     if target("CARGO_CFG_TARGET_OS") == "linux" && target("CARGO_CFG_TARGET_ENV") == "gnu" {
-        println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+        println!("cargo:rustc-link-arg-bins=-no-pie");
     }
 }
