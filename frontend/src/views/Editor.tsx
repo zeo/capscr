@@ -49,6 +49,7 @@ import {
   type TextOp,
 } from "./editorShapes";
 import * as hist from "./editorHistory";
+import { runForEditorSession } from "./editorSession";
 import { applyBlur } from "./editorPixelate";
 import { resizeEditorCanvas } from "./editorCanvas";
 
@@ -185,6 +186,9 @@ export function Editor() {
 
   let drag: Drag | null = null;
   let loadGeneration = 0;
+  // A new capture invalidates old export feedback; edits and pastes in the
+  // same capture must still let a save mark the snapshot actually written.
+  let editorSession = 0;
 
   const loaded = () => history() !== null;
   const snapshot = () => {
@@ -258,6 +262,7 @@ export function Editor() {
   };
 
   const loadImage = async (path: string) => {
+    editorSession++;
     const generation = ++loadGeneration;
     const isCurrent = () => generation === loadGeneration;
     resetSession();
@@ -406,7 +411,11 @@ export function Editor() {
       if (scene.selection) drawSelection(ctx, scene.selection, scene.scale);
     });
   });
-  onCleanup(() => cancelAnimationFrame(frame));
+  onCleanup(() => {
+    loadGeneration++;
+    editorSession++;
+    cancelAnimationFrame(frame);
+  });
 
   const stepZoom = (dir: 1 | -1) => {
     const cur = scale();
@@ -1251,22 +1260,25 @@ export function Editor() {
     setBusy("save");
     setStatus({ tone: "", msg: "writing..." });
     try {
-      // encode in the source file's format so a .jpg path never receives
-      // PNG bytes that downstream tools would misread
-      const bytes = await exportBytes(mime, true);
-      const savedPath = await invoke<string>("save_edited_image", bytes, {
-        headers: { "x-capscr-target": encodeURIComponent(path) },
-      });
-      // a new image may have been opened while the write was in flight
-      if (imagePath() !== path) return;
-      // staged sessions mint their real file here; point at it so a
-      // second save overwrites the capture instead of the dead stage
-      setImagePath(savedPath);
-      const h = history();
-      if (h) setHistory(hist.markSaved(h, exported));
-      setStatus({ tone: "ok", msg: "saved." });
-    } catch (e) {
-      setStatus({ tone: "err", msg: `save failed: ${e}` });
+      await runForEditorSession(
+        () => editorSession,
+        async () => {
+          // Encode in the source format so a .jpg path never receives PNG bytes.
+          const bytes = await exportBytes(mime, true);
+          return invoke<string>("save_edited_image", bytes, {
+            headers: { "x-capscr-target": encodeURIComponent(path) },
+          });
+        },
+        (savedPath) => {
+          if (imagePath() !== path) return;
+          // Staged sessions mint their real file here; point future saves at it.
+          setImagePath(savedPath);
+          const h = history();
+          if (h) setHistory(hist.markSaved(h, exported));
+          setStatus({ tone: "ok", msg: "saved." });
+        },
+        (error) => setStatus({ tone: "err", msg: "save failed: " + error }),
+      );
     } finally {
       setBusy(null);
     }
@@ -1278,11 +1290,13 @@ export function Editor() {
     setBusy("copy");
     setStatus({ tone: "", msg: "copying..." });
     try {
-      // clipboard always wants PNG, which the Rust ClipboardManager decodes
-      await invoke<void>("copy_edited_image_to_clipboard", await exportBytes("image/png", true));
-      setStatus({ tone: "ok", msg: "copied to clipboard." });
-    } catch (e) {
-      setStatus({ tone: "err", msg: `copy failed: ${e}` });
+      await runForEditorSession(
+        () => editorSession,
+        // ClipboardManager decodes a PNG regardless of the source image type.
+        async () => invoke<void>("copy_edited_image_to_clipboard", await exportBytes("image/png", true)),
+        () => setStatus({ tone: "ok", msg: "copied to clipboard." }),
+        (error) => setStatus({ tone: "err", msg: "copy failed: " + error }),
+      );
     } finally {
       setBusy(null);
     }
@@ -1294,13 +1308,15 @@ export function Editor() {
     setBusy("upload");
     setStatus({ tone: "", msg: "uploading..." });
     try {
-      const result = await invoke<{ url: string; delete_url: string | null }>(
-        "upload_edited_image",
-        await exportBytes("image/png", true),
+      await runForEditorSession(
+        () => editorSession,
+        async () => invoke<{ url: string; delete_url: string | null }>(
+          "upload_edited_image",
+          await exportBytes("image/png", true),
+        ),
+        (result) => setStatus({ tone: "ok", msg: result.url }),
+        (error) => setStatus({ tone: "err", msg: "upload failed: " + error }),
       );
-      setStatus({ tone: "ok", msg: result.url });
-    } catch (e) {
-      setStatus({ tone: "err", msg: `upload failed: ${e}` });
     } finally {
       setBusy(null);
     }
