@@ -30,6 +30,7 @@ import { api, type HistoryEntry } from "../api";
 import type { CaptureHistory } from "../captureHistory";
 import { createThumbnailQueue } from "./thumbnailQueue";
 import { createHistoryHints } from "./historyHints";
+import { createHistoryFilter, type FilterKind } from "./historyFilter";
 import { hdrSupported } from "../hdrSupport";
 import { TrimModal } from "../components/TrimModal";
 import {
@@ -40,8 +41,6 @@ import {
   TILE_GAP,
   TILE_MIN_WIDTH,
 } from "./historyGrid";
-
-type FilterKind = "all" | "images" | "gifs" | "videos" | "hdr";
 
 // the hdr pill only shows where captures can produce hdr files
 const FILTER_PILLS = () =>
@@ -316,19 +315,8 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
   // path of the recording currently open in the trim modal, or null
   const [trimPath, setTrimPath] = createSignal<string | null>(null);
 
-  const filtered = createMemo(() => {
-    const list = entries() ?? [];
-    const needle = search().trim().toLowerCase();
-    const kind = filter();
-    return list.filter((e) => {
-      if (kind === "gifs" && !e.is_gif) return false;
-      if (kind === "videos" && !e.is_mp4) return false;
-      if (kind === "images" && (e.is_gif || e.is_mp4)) return false;
-      if (kind === "hdr" && !e.has_hdr) return false;
-      if (needle && !e.filename.toLowerCase().includes(needle)) return false;
-      return true;
-    });
-  });
+  const matchEntries = createHistoryFilter();
+  const filtered = createMemo(() => matchEntries(entries() ?? [], search(), filter()));
 
   let armTimer: ReturnType<typeof setTimeout> | undefined;
   let errorTimer: ReturnType<typeof setTimeout> | undefined;
