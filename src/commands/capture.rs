@@ -1175,6 +1175,8 @@ fn save_worker_keeps_only_the_callers_independent_owner() {
     assert!(weak.upgrade().is_none());
 }
 
+type OnCaptureSaved = Box<dyn FnOnce(&std::path::Path, HdrSidecarStatus) + Send>;
+
 // returns Some(path) when a fresh file was written by this call
 // callers use it to tie the HDR sidecar to the right basename because
 // state.last_save may refer to an earlier clipboard-only capture
@@ -1199,7 +1201,7 @@ fn run_post_action(
     let do_save_async = |img: Arc<RgbaImage>,
                          hdr: Option<crate::capture::HdrBitmap>,
                          app_handle: AppHandle,
-                         on_saved: Box<dyn FnOnce(&std::path::Path, HdrSidecarStatus) + Send>|
+                         on_saved: OnCaptureSaved|
      -> anyhow::Result<PathBuf> {
         let pending_write = PendingFileMutation::begin().map_err(anyhow::Error::msg)?;
         if let Err(e) = std::fs::create_dir_all(&config.output.directory) {
