@@ -340,6 +340,9 @@ function Hub() {
         });
     }, 4000);
 
+    // A modal can temporarily have no focused control, for example when trim
+    // disables its buttons during export. Check its presence, not focus.
+    const modalOpen = () => document.querySelector('[aria-modal="true"]') !== null;
     const onKey = (ev: KeyboardEvent) => {
       // prevent default browser find dialog (ctrl+f)
       if (ev.key.toLowerCase() === "f" && (ev.ctrlKey || ev.metaKey)) {
@@ -349,7 +352,7 @@ function Hub() {
       // F1 — toggle the shortcuts cheatsheet, no modifiers required.
       if (ev.key === "F1" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
         ev.preventDefault();
-        setShowShortcuts((v) => !v);
+        if (!modalOpen()) setShowShortcuts((v) => !v);
         return;
       }
       // escape — close the cheatsheet if it's open.
@@ -366,7 +369,7 @@ function Hub() {
       const target = TABS.find((t) => t.key === k);
       if (!target) return;
       ev.preventDefault();
-      tryChangeTab(target);
+      if (!modalOpen()) tryChangeTab(target);
     };
     window.addEventListener("keydown", onKey);
     unlisteners.push(() => window.removeEventListener("keydown", onKey));
