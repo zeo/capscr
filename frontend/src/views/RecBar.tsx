@@ -1,6 +1,7 @@
 import { batch, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { invoke } from "../host";
 import { IS_LINUX } from "../keys";
+import { recordingBarShortcut } from "./recbarShortcuts";
 import { watchBarState, type BarState } from "./recbarState";
 
 const PRESETS: [string, number, number][] = [
@@ -55,12 +56,17 @@ export function RecBar() {
     invoke("recbar_pause", { paused: bar().mode !== "paused" }).catch(() => {});
 
   const onKey = (e: KeyboardEvent) => {
-    const mode = bar().mode;
-    if (mode === "armed" && e.key === "Enter") record();
-    else if (mode === "armed" && e.key === "Escape") cancel();
-    else if ((mode === "recording" || mode === "paused") && e.key === " ") togglePause();
-    else return;
+    const control = e.target instanceof Element
+      ? e.target.closest("button, select")?.localName
+      : undefined;
+    const shortcut = recordingBarShortcut(bar().mode, e, control);
+    if (!shortcut) return;
     e.preventDefault();
+    // A held shortcut must not queue commands while the previous one settles.
+    if (e.repeat) return;
+    if (shortcut === "record") record();
+    else if (shortcut === "cancel") cancel();
+    else togglePause();
   };
 
   onMount(() => {
