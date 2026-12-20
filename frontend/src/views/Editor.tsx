@@ -50,6 +50,7 @@ import {
 } from "./editorShapes";
 import * as hist from "./editorHistory";
 import { applyBlur } from "./editorPixelate";
+import { resizeEditorCanvas } from "./editorCanvas";
 
 type Tool = "select" | Op["kind"] | "crop";
 
@@ -396,10 +397,7 @@ export function Editor() {
     };
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
-      if (canvasRef.width !== scene.size.w || canvasRef.height !== scene.size.h) {
-        canvasRef.width = scene.size.w;
-        canvasRef.height = scene.size.h;
-      }
+      resizeEditorCanvas(canvasRef, scene.size.w, scene.size.h);
       const ctx = canvasRef.getContext("2d");
       if (!ctx) return;
       paint(ctx, scene.base, scene.ops);
