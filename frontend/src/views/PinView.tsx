@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, onCleanup, onMount } from "solid-js";
 import { appWindow, fileSrc } from "../host";
 import { X } from "../icons";
 import { api } from "../api";
@@ -6,7 +6,6 @@ import { api } from "../api";
 export function PinView(props: { label: string }) {
   const [imagePath, setImagePath] = createSignal<string | null>(null);
   const [opacity, setOpacity] = createSignal<number>(1.0);
-  const [hovered, setHovered] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
   // the pin window is created hidden and revealed once we know its size. every
@@ -105,11 +104,7 @@ export function PinView(props: { label: string }) {
   });
 
   return (
-    <div
-      class="pin-container"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
+    <div class="pin-container">
       <div
         onPointerDown={manualDrag() ? startManualDrag : undefined}
         class="pin-drag-region"
@@ -127,23 +122,28 @@ export function PinView(props: { label: string }) {
           <div class="pin-error">{error() ?? "nothing pinned"}</div>
         )}
       </div>
-      <Show when={hovered()}>
-        <div class="pin-controls">
-          <input
-            type="range"
-            min="0.1"
-            max="1.0"
-            step="0.05"
-            value={opacity()}
-            onInput={(e) => setOpacity(parseFloat(e.currentTarget.value))}
-            class="pin-opacity-slider"
-            title="adjust opacity"
-          />
-          <button class="pin-close-btn" onClick={closePin} title="close">
-            <X size={12} />
-          </button>
-        </div>
-      </Show>
+      <div class="pin-controls">
+        <input
+          type="range"
+          min="0.1"
+          max="1.0"
+          step="0.05"
+          value={opacity()}
+          onInput={(e) => setOpacity(parseFloat(e.currentTarget.value))}
+          class="pin-opacity-slider"
+          aria-label="adjust pinned image opacity"
+          title="adjust opacity"
+        />
+        <button
+          type="button"
+          class="pin-close-btn"
+          onClick={closePin}
+          aria-label="close pin"
+          title="close"
+        >
+          <X size={12} />
+        </button>
+      </div>
     </div>
   );
 }

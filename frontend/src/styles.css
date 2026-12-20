@@ -2364,11 +2364,20 @@ kbd {
   z-index: 100;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.15s ease-in-out;
 }
 
-.pin-container:hover .pin-controls {
+.pin-container:hover .pin-controls,
+.pin-controls:focus-within {
   opacity: 1;
+  pointer-events: auto;
+}
+
+.pin-opacity-slider:focus-visible,
+.pin-close-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .pin-opacity-slider {
