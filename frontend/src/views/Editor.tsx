@@ -69,10 +69,11 @@ type Draft = Op | CropDraft;
 
 type Base = HTMLImageElement | HTMLCanvasElement;
 
-type Drag =
+type Drag = { pointerId: number } & (
   | { kind: "draw"; start: Point }
   | { kind: "move"; start: Point; index: number; orig: Op }
-  | { kind: "resize"; handle: Handle; index: number; orig: Op };
+  | { kind: "resize"; handle: Handle; index: number; orig: Op }
+);
 
 const TOOLS: { id: Tool; title: string; key: string; icon: typeof ArrowRight }[] = [
   { id: "select", title: "select / move", key: "v", icon: MousePointer2 },
@@ -1020,7 +1021,7 @@ export function Editor() {
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (e.button !== 0 || !loaded() || busy() !== null || textEdit()) return;
+    if (drag || e.button !== 0 || !loaded() || busy() !== null || textEdit()) return;
     const p = pointFromEvent(e);
     const t = tool();
     canvasRef.setPointerCapture(e.pointerId);
@@ -1029,7 +1030,7 @@ export function Editor() {
     const selOp = selectedOp();
     const handle = selOp && handleAt(selOp, p, HANDLE_SIZE / scale());
     if (sel !== null && selOp && handle) {
-      drag = { kind: "resize", handle, index: sel, orig: selOp };
+      drag = { pointerId: e.pointerId, kind: "resize", handle, index: sel, orig: selOp };
       return;
     }
 
@@ -1046,7 +1047,7 @@ export function Editor() {
         return;
       }
       selectShape(idx);
-      drag = { kind: "move", start: p, index: idx, orig: hit };
+      drag = { pointerId: e.pointerId, kind: "move", start: p, index: idx, orig: hit };
       return;
     }
 
@@ -1057,7 +1058,7 @@ export function Editor() {
       selectShape(list.length);
       return;
     }
-    drag = { kind: "draw", start: p };
+    drag = { pointerId: e.pointerId, kind: "draw", start: p };
     const stroke = { color: color(), width: strokeWidth() };
     const box = { origin: p, size: { w: 0, h: 0 } };
     if (t === "arrow" || t === "line" || t === "highlight") setDraft({ kind: t, from: p, to: p, ...stroke });
@@ -1076,9 +1077,9 @@ export function Editor() {
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!loaded()) return;
-    const p = pointFromEvent(e);
     const active = drag;
+    if (!loaded() || (active && active.pointerId !== e.pointerId)) return;
+    const p = pointFromEvent(e);
     if (!active) {
       updateHoverCursor(p);
       return;
@@ -1108,10 +1109,10 @@ export function Editor() {
     }
   }
 
-  function onPointerUp() {
+  function onPointerUp(e: PointerEvent) {
     const active = drag;
+    if (!active || active.pointerId !== e.pointerId) return;
     drag = null;
-    if (!active) return;
     if (active.kind !== "draw") {
       const live = liveOps();
       if (live) pushOps(live);
@@ -1136,7 +1137,8 @@ export function Editor() {
     selectShape(list.length);
   }
 
-  function onPointerCancel() {
+  function onPointerCancel(e: PointerEvent) {
+    if (drag?.pointerId !== e.pointerId) return;
     drag = null;
     setDraft(null);
     setLiveOps(null);
@@ -1632,6 +1634,7 @@ export function Editor() {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerCancel}
+            onLostPointerCapture={onPointerCancel}
             onDblClick={onDoubleClick}
           />
           <Show when={textEdit()}>
