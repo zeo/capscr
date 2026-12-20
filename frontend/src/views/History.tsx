@@ -516,12 +516,17 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
             <div class="empty">
               <span class="stick" />
               no captures yet
-              <p>
-                press <kbd>{hints().screenshotHotkey}</kbd> to drag a region capture to clipboard,
-                or <kbd>{hints().recordGifHotkey}</kbd> to record a GIF.
-              </p>
+              <Show
+                when={hints().screenshotHotkey}
+                fallback={<p>choose <strong>region</strong> in the title bar to capture a region.</p>}
+              >
+                {(key) => <p>press <kbd>{key()}</kbd> to capture a region.</p>}
+              </Show>
+              <Show when={hints().recordGifHotkey}>
+                {(key) => <p>press <kbd>{key()}</kbd> to record a GIF.</p>}
+              </Show>
               <p class="muted" style="margin-top: 8px; font-size: 11px;">
-                rebind these in <strong>tasks</strong> · destinations live in <strong>destinations</strong>.
+                set capture shortcuts in <strong>tasks</strong> · destinations live in <strong>destinations</strong>.
               </p>
               <Show when={hints().outputDir}>
                 <p class="muted" style="margin-top: 12px; font-size: 10px;">

@@ -108,8 +108,31 @@ describe("History empty-state hints", () => {
     unbound.capture_tasks[1].hotkey = "";
     mutateConfig(unbound);
     const { hints } = mount();
-    expect(hints().screenshotHotkey).toBe("your screenshot key");
+    expect(hints().screenshotHotkey).toBeUndefined();
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("does not advertise a disabled or deleted GIF shortcut", () => {
+    const unbound = saved("/saved");
+    unbound.capture_tasks[2].id = "gif-save";
+    unbound.capture_tasks[2].hotkey = "";
+    mutateConfig(unbound);
+    const { hints } = mount();
+    expect(hints().recordGifHotkey).toBeUndefined();
+    mutateConfig({ ...unbound, capture_tasks: unbound.capture_tasks.slice(0, 2) });
+    expect(hints().recordGifHotkey).toBeUndefined();
+    expect(hints().screenshotHotkey).toBe("F8");
+  });
+
+  it("does not label a reassigned shortcut with its original capture mode", () => {
+    const changed = saved("/saved");
+    changed.capture_tasks[1].capture_mode = "fullscreen";
+    changed.capture_tasks[2].id = "gif-save";
+    changed.capture_tasks[2].capture_mode = "region-mp4";
+    mutateConfig(changed);
+    const { hints } = mount();
+    expect(hints().screenshotHotkey).toBe("Ctrl+R");
+    expect(hints().recordGifHotkey).toBeUndefined();
   });
 
   it("keeps safe defaults when both saved reads fail", async () => {
@@ -119,7 +142,7 @@ describe("History empty-state hints", () => {
     await settle();
     expect(invoke).toHaveBeenCalledTimes(2);
     expect(hints()).toEqual({
-      outputDir: "", screenshotHotkey: "your screenshot key", recordGifHotkey: "Ctrl+Shift+G",
+      outputDir: "", screenshotHotkey: undefined, recordGifHotkey: undefined,
     });
   });
 });

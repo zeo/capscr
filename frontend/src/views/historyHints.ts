@@ -6,14 +6,15 @@ import { captureTaskSaveState, config } from "../store";
 function hintsFor(c?: AppConfig) {
   // Task bindings, not the legacy hotkeys.* fields, are what actually fire.
   const tasks = c?.capture_tasks ?? [];
-  const shot = tasks.find((t) => t.id === "screenshot-save-clipboard") ??
-    tasks.find((t) => t.capture_mode === "region" && t.hotkey);
-  const gif = tasks.find((t) => t.id === "gif-save") ??
-    tasks.find((t) => t.capture_mode === "region-gif" && t.hotkey);
+  const hotkeyFor = (id: string, mode: "region" | "region-gif") => {
+    const task = tasks.find((t) => t.id === id && t.capture_mode === mode) ??
+      tasks.find((t) => t.capture_mode === mode && t.hotkey);
+    return task?.hotkey || undefined;
+  };
   return {
     outputDir: c?.output.directory ?? "",
-    screenshotHotkey: shot?.hotkey || "your screenshot key",
-    recordGifHotkey: gif?.hotkey || "Ctrl+Shift+G",
+    screenshotHotkey: hotkeyFor("screenshot-save-clipboard", "region"),
+    recordGifHotkey: hotkeyFor("gif-save", "region-gif"),
   };
 }
 
