@@ -5,7 +5,11 @@ pub fn take_screenshot(
     post: TaskPostAction,
     app: AppHandle,
 ) -> Result<(), String> {
-    let app_handle = app;
+    spawn_screenshot(mode, post, app);
+    Ok(())
+}
+
+pub(crate) fn spawn_screenshot(mode: CaptureModeArg, post: TaskPostAction, app_handle: AppHandle) {
     std::thread::spawn(move || {
         let outcome = catch_panic(
             || run_capture_pipeline(mode, post, &app_handle),
@@ -18,11 +22,10 @@ pub fn take_screenshot(
             let state = app_state();
             let show = state.config.lock().unwrap().ui.show_notifications;
             if show {
-                let _ = show_notification("Capture failed", &friendly);
+                show_capture_failure("Capture failed", &friendly, &e);
             }
         }
     });
-    Ok(())
 }
 
 fn catch_panic<T>(operation: impl FnOnce() -> anyhow::Result<T>, label: &str) -> anyhow::Result<T> {
@@ -41,6 +44,40 @@ fn panic_message(panic_info: Box<dyn Any + Send>) -> String {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Couldn't copy capture to the clipboard: {cause:#}")]
+struct ClipboardCaptureError {
+    cause: anyhow::Error,
+    pending_notice: Option<Arc<HistoryCaptureNotice>>,
+}
+
+fn finish_clipboard_capture(
+    copy_result: anyhow::Result<()>,
+    pending_notice: Option<Arc<HistoryCaptureNotice>>,
+    on_copied: impl FnOnce(),
+) -> anyhow::Result<()> {
+    copy_result.map_err(|cause| ClipboardCaptureError {
+        cause,
+        pending_notice,
+    })?;
+    on_copied();
+    Ok(())
+}
+
+fn show_capture_failure(title: &str, message: &str, error: &anyhow::Error) {
+    if let Some(clipboard) = error.downcast_ref::<ClipboardCaptureError>() {
+        if let Some(pending) = &clipboard.pending_notice {
+            // If history is still saving, tell the user about both outcomes
+            // together. The copy error is still emitted to the app immediately.
+            pending.action_finished("Clipboard copy failed", message.into(), true);
+        } else {
+            let _ = show_notification("Clipboard copy failed", message);
+        }
+    } else {
+        let _ = show_notification(title, message);
+    }
+}
+
 #[cfg(test)]
 mod task_failure_tests {
     use super::*;
@@ -54,6 +91,30 @@ mod task_failure_tests {
         .expect_err("the panic should be converted to an error");
         assert_eq!(error.to_string(), "task panicked: selector failed");
     }
+
+    #[test]
+    fn clipboard_copy_failure_preserves_cause_without_success_feedback() {
+        for cause in [
+            "Clipboard occupied after retries",
+            "Image too large for clipboard",
+            "Clipboard device access denied",
+        ] {
+            let error = finish_clipboard_capture(Err(anyhow::anyhow!("{cause}")), None, || {
+                panic!("failed clipboard copy must not trigger success feedback");
+            })
+            .expect_err("clipboard copy must not report success");
+            let message = format!("Couldn't copy capture to the clipboard: {cause}");
+            assert_eq!(error.to_string(), message);
+            assert_eq!(humanize_capture_error(&error), message);
+        }
+    }
+
+    #[test]
+    fn clipboard_copy_success_triggers_feedback() {
+        let mut copied = false;
+        finish_clipboard_capture(Ok(()), None, || copied = true).unwrap();
+        assert!(copied);
+    }
 }
 
 // translate the raw anyhow chain into something a non-engineer can act on.
@@ -61,6 +122,9 @@ mod task_failure_tests {
 // debugging info isn't lost.
 fn humanize_capture_error(e: &anyhow::Error) -> String {
     let raw = format!("{:#}", e);
+    if e.is::<ClipboardCaptureError>() {
+        return raw;
+    }
     let s = raw.to_lowercase();
     if s.contains("d3d11") || s.contains("device") || s.contains("dxgi") {
         "GPU couldn't initialise the capture pipeline. Try updating your graphics driver or rebooting.".into()
@@ -606,14 +670,19 @@ fn run_capture_pipeline_inner(
         );
         let dimensions = image.dimensions();
         drop(image);
-        maybe_write_hdr_sidecar(&path, &hdr_bitmap, &config);
+        let hdr_status = maybe_write_hdr_sidecar(
+            &path,
+            hdr_bitmap.as_ref(),
+            &config,
+            crate::capture::encode_hdr_png,
+        );
         drop(hdr_bitmap);
         *state.last_save.lock().unwrap() = Some(path.clone());
         notify_capture_saved(app, sized_save(&path, Some(dimensions)));
         open_editor_window(app, &path.to_string_lossy());
         Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
         if config.ui.show_notifications {
-            let _ = show_notification("Capture opened", &path.to_string_lossy());
+            show_capture_notice("Capture opened", &path.to_string_lossy(), hdr_status);
         }
         return Ok(());
     }
@@ -859,32 +928,169 @@ fn active_monitor_origin() -> Option<(i32, i32)> {
         })
 }
 
-// if the user opted into HDR preservation and the source produced an HDR
-// bitmap, write a `<basename>.hdr.png` sidecar next to the SDR file. Failures
-// are reported via tracing but never fail the overall capture — the SDR file
-// is the source of truth.
-fn maybe_write_hdr_sidecar(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HdrSidecarStatus {
+    Skipped,
+    Saved,
+    Failed,
+}
+
+// The SDR file is already saved. Surface a sidecar failure without treating
+// the capture itself as failed or suppressing its History and plugin events.
+fn maybe_write_hdr_sidecar<T>(
     sdr_path: &std::path::Path,
-    hdr: &Option<crate::capture::HdrBitmap>,
+    hdr: Option<&T>,
     config: &Config,
-) {
+    encode: impl FnOnce(&std::path::Path, &T, crate::capture::HdrTransfer) -> anyhow::Result<()>,
+) -> HdrSidecarStatus {
     if !config.output.preserve_hdr {
-        return;
+        return HdrSidecarStatus::Skipped;
     }
-    let Some(bitmap) = hdr.as_ref() else { return };
-    let stem = match sdr_path.file_stem() {
-        Some(s) => s.to_os_string(),
-        None => return,
+    let Some(bitmap) = hdr else {
+        return HdrSidecarStatus::Skipped;
     };
-    let mut sidecar_name = stem;
+    let Some(stem) = sdr_path.file_stem() else {
+        return HdrSidecarStatus::Skipped;
+    };
+    let mut sidecar_name = stem.to_os_string();
     sidecar_name.push(".hdr.png");
     let sidecar_path = sdr_path.with_file_name(sidecar_name);
     let transfer = match config.capture.hdr.output_format {
         crate::config::HdrOutputFormat::Pq => crate::capture::HdrTransfer::Pq,
         crate::config::HdrOutputFormat::Hlg => crate::capture::HdrTransfer::Hlg,
     };
-    if let Err(e) = crate::capture::encode_hdr_png(&sidecar_path, bitmap, transfer) {
-        tracing::warn!("hdr sidecar write failed for {sidecar_path:?}: {e}");
+    match encode(&sidecar_path, bitmap, transfer) {
+        Ok(()) => HdrSidecarStatus::Saved,
+        Err(e) => {
+            tracing::warn!("hdr sidecar write failed for {sidecar_path:?}: {e:#}");
+            HdrSidecarStatus::Failed
+        }
+    }
+}
+
+fn capture_notice_body(body: &str, hdr: HdrSidecarStatus) -> std::borrow::Cow<'_, str> {
+    if hdr == HdrSidecarStatus::Failed {
+        format!("Saved the standard image, but couldn't save the HDR copy.\n{body}").into()
+    } else {
+        body.into()
+    }
+}
+
+fn show_capture_notice(title: &str, body: &str, hdr: HdrSidecarStatus) {
+    let _ = show_notification(title, &capture_notice_body(body, hdr));
+}
+
+#[derive(Debug, Default)]
+struct HistoryCaptureNoticeState {
+    action: Option<(&'static str, String)>,
+    hdr: Option<HdrSidecarStatus>,
+}
+
+impl HistoryCaptureNoticeState {
+    fn take_ready(&mut self) -> Option<(&'static str, String, HdrSidecarStatus)> {
+        let hdr = self.hdr?;
+        self.action.take().map(|(title, body)| (title, body, hdr))
+    }
+}
+
+// History encoding and copying/uploading run independently. Whichever finishes
+// last shows the one notification, without keeping the first thread waiting.
+#[derive(Debug, Default)]
+struct HistoryCaptureNotice(std::sync::Mutex<HistoryCaptureNoticeState>);
+
+impl HistoryCaptureNotice {
+    fn update(&self, update: impl FnOnce(&mut HistoryCaptureNoticeState)) {
+        let ready = {
+            let mut state = self.0.lock().unwrap();
+            update(&mut state);
+            state.take_ready()
+        };
+        if let Some((title, body, hdr)) = ready {
+            show_capture_notice(title, &body, hdr);
+        }
+    }
+
+    fn sidecar_finished(&self, hdr: HdrSidecarStatus) {
+        self.update(|state| state.hdr = Some(hdr));
+    }
+
+    fn action_finished(&self, title: &'static str, body: String, history_scheduled: bool) {
+        self.update(|state| {
+            if !history_scheduled {
+                state.hdr = Some(HdrSidecarStatus::Skipped);
+            }
+            state.action = Some((title, body));
+        });
+    }
+}
+
+#[cfg(test)]
+mod hdr_sidecar_notice_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sidecar_success_and_failure_have_distinct_feedback() {
+        let mut config = Config::default();
+        config.output.preserve_hdr = true;
+        config.capture.hdr.output_format = crate::config::HdrOutputFormat::Hlg;
+        let sdr = Path::new("frame.png");
+        let encode = |sidecar: &Path, _: &(), transfer| {
+            assert_eq!(sidecar, Path::new("frame.hdr.png"));
+            assert_eq!(transfer, crate::capture::HdrTransfer::Hlg);
+            Ok(())
+        };
+        let success = maybe_write_hdr_sidecar(sdr, Some(&()), &config, encode);
+        assert_eq!(success, HdrSidecarStatus::Saved);
+        assert_eq!(capture_notice_body("frame.png", success), "frame.png");
+        let failure = maybe_write_hdr_sidecar(sdr, Some(&()), &config, |_, _, _| {
+            anyhow::bail!("disk full")
+        });
+        assert_eq!(failure, HdrSidecarStatus::Failed);
+        assert_eq!(
+            capture_notice_body("frame.png", failure),
+            "Saved the standard image, but couldn't save the HDR copy.\nframe.png"
+        );
+    }
+
+    #[test]
+    fn no_sidecar_attempt_is_not_a_failure() {
+        let sdr = Path::new("frame.png");
+        let mut config = Config::default();
+        assert_eq!(
+            maybe_write_hdr_sidecar(sdr, Some(&()), &config, |_, _, _| {
+                panic!("disabled sidecars must not be encoded")
+            }),
+            HdrSidecarStatus::Skipped
+        );
+        config.output.preserve_hdr = true;
+        assert_eq!(
+            maybe_write_hdr_sidecar(sdr, None::<&()>, &config, |_, _, _| {
+                panic!("an SDR source has no sidecar to encode")
+            }),
+            HdrSidecarStatus::Skipped
+        );
+    }
+
+    #[test]
+    fn history_and_action_join_once_in_either_order() {
+        for encode_finishes_first in [false, true] {
+            let mut notice = HistoryCaptureNoticeState::default();
+            let hdr = Some(HdrSidecarStatus::Failed);
+            let action = Some(("Copied", "Capture on clipboard".into()));
+            if encode_finishes_first {
+                notice.hdr = hdr;
+            } else {
+                notice.action = action.clone();
+            }
+            assert!(notice.take_ready().is_none());
+            notice.hdr = hdr;
+            notice.action = action;
+            let (title, body, status) = notice.take_ready().unwrap();
+            assert_eq!(title, "Copied");
+            assert!(capture_notice_body(&body, status).contains("couldn't save the HDR copy"));
+            assert!(notice.take_ready().is_none());
+        }
     }
 }
 
@@ -929,19 +1135,24 @@ impl Drop for PendingFileMutation {
 }
 
 // The worker needs the SDR pixels only through the main encode. Return
-// just the dimensions: post-save hooks and a possible clipboard wait
+// metadata only: later notifications and a possible clipboard wait
 // should retain neither the worker's image nor its raw HDR sidecar.
 fn save_worker_image(
     image: Arc<RgbaImage>,
     path: &std::path::Path,
     hdr: Option<crate::capture::HdrBitmap>,
     config: &Config,
-) -> anyhow::Result<(u32, u32)> {
+) -> anyhow::Result<((u32, u32), HdrSidecarStatus)> {
     let dimensions = image.dimensions();
     save_image(&image, path, config.output.format, config.output.quality)?;
     drop(image);
-    maybe_write_hdr_sidecar(path, &hdr, config);
-    Ok(dimensions)
+    let hdr_status = maybe_write_hdr_sidecar(
+        path,
+        hdr.as_ref(),
+        config,
+        crate::capture::encode_hdr_png,
+    );
+    Ok((dimensions, hdr_status))
 }
 
 #[test]
@@ -950,8 +1161,9 @@ fn save_worker_keeps_only_the_callers_independent_owner() {
     let path = dir.path().join("frame.png");
     let config = Config::default();
     let image = Arc::new(RgbaImage::from_pixel(3, 5, image::Rgba([1, 2, 3, 4])));
-    let dimensions = save_worker_image(image.clone(), &path, None, &config).unwrap();
+    let (dimensions, hdr) = save_worker_image(image.clone(), &path, None, &config).unwrap();
     assert_eq!(dimensions, (3, 5));
+    assert_eq!(hdr, HdrSidecarStatus::Skipped);
     assert_eq!(Arc::strong_count(&image), 1);
     assert_eq!(image::open(&path).unwrap().into_rgba8(), *image);
 
@@ -987,7 +1199,7 @@ fn run_post_action(
     let do_save_async = |img: Arc<RgbaImage>,
                          hdr: Option<crate::capture::HdrBitmap>,
                          app_handle: AppHandle,
-                         on_saved: Box<dyn FnOnce(&std::path::Path) + Send>|
+                         on_saved: Box<dyn FnOnce(&std::path::Path, HdrSidecarStatus) + Send>|
      -> anyhow::Result<PathBuf> {
         let pending_write = PendingFileMutation::begin().map_err(anyhow::Error::msg)?;
         if let Err(e) = std::fs::create_dir_all(&config.output.directory) {
@@ -1001,14 +1213,14 @@ fn run_post_action(
             let _pending_write = pending_write;
             let t0 = std::time::Instant::now();
             match save_worker_image(img, &path_clone, hdr, &config_clone) {
-                Ok(dimensions) => {
+                Ok((dimensions, hdr_status)) => {
                     *app_state().last_save.lock().unwrap() = Some(path_clone.clone());
                     tracing::info!(
                         "Background save completed in {}ms",
                         t0.elapsed().as_millis()
                     );
                     notify_capture_saved(&app_handle, sized_save(&path_clone, Some(dimensions)));
-                    on_saved(&path_clone);
+                    on_saved(&path_clone, hdr_status);
                 }
                 Err(e) => {
                     tracing::error!("Background save_image failed: {e:#}");
@@ -1028,7 +1240,8 @@ fn run_post_action(
 
     let do_save_to_history_async = |img: Arc<RgbaImage>,
                                     hdr: Option<crate::capture::HdrBitmap>,
-                                    app_handle: AppHandle|
+                                    app_handle: AppHandle,
+                                    notice: Option<Arc<HistoryCaptureNotice>>|
      -> Option<PathBuf> {
         if !config.ui.save_clipboard_to_history {
             return None;
@@ -1052,18 +1265,23 @@ fn run_post_action(
         std::thread::spawn(move || {
             let _pending_write = pending_write;
             let t0 = std::time::Instant::now();
-            match save_worker_image(img, &path_clone, hdr, &config_clone) {
-                Ok(dimensions) => {
+            let hdr_status = match save_worker_image(img, &path_clone, hdr, &config_clone) {
+                Ok((dimensions, hdr_status)) => {
                     tracing::info!(
                         "Background save to history completed in {}ms",
                         t0.elapsed().as_millis()
                     );
                     notify_capture_saved(&app_handle, sized_save(&path_clone, Some(dimensions)));
+                    hdr_status
                 }
                 Err(e) => {
                     tracing::error!("Background save_image to history failed: {e:#}");
                     let _ = std::fs::remove_file(&path_clone);
+                    HdrSidecarStatus::Skipped
                 }
+            };
+            if let Some(notice) = notice {
+                notice.sidecar_finished(hdr_status);
             }
         });
         Some(path)
@@ -1090,68 +1308,87 @@ fn run_post_action(
                 image,
                 hdr_bitmap,
                 app.clone(),
-                Box::new(move |path| {
+                Box::new(move |path, hdr_status| {
                     Sound::Screenshot.play_if_enabled(play);
                     if show {
-                        let _ = show_notification("Capture saved", &path.to_string_lossy());
+                        show_capture_notice("Capture saved", &path.to_string_lossy(), hdr_status);
                     }
                 }),
             )?;
             Ok(Some(path))
         }
         TaskPostAction::Clipboard => {
-            let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
-            let clipboard_ok = do_clipboard().is_ok();
+            let notice = (config.ui.show_notifications && hdr_bitmap.is_some())
+                .then(|| Arc::new(HistoryCaptureNotice::default()));
+            let history_path =
+                do_save_to_history_async(image.clone(), hdr_bitmap, app.clone(), notice.clone());
+            let copy_result = do_clipboard();
             drop(image);
-            Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
-            if config.ui.show_notifications {
-                let title = if clipboard_ok {
-                    "Copied"
-                } else {
-                    "Clipboard busy"
-                };
-                let body = if clipboard_ok {
-                    "Capture on clipboard"
-                } else {
-                    "Capture ready but clipboard was occupied"
-                };
-                let _ = show_notification(title, body);
-            }
+            let pending_notice = if history_path.is_some() {
+                notice.clone()
+            } else {
+                None
+            };
+            finish_clipboard_capture(copy_result, pending_notice, || {
+                Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);
+                if let Some(notice) = notice {
+                    notice.action_finished(
+                        "Copied",
+                        "Capture on clipboard".into(),
+                        history_path.is_some(),
+                    );
+                } else if config.ui.show_notifications {
+                    let _ = show_notification("Copied", "Capture on clipboard");
+                }
+            })?;
             Ok(history_path)
         }
         TaskPostAction::SaveAndClipboard => {
             // the encode and the clipboard copy overlap; the toast waits for both
-            let (clip_tx, clip_rx) = std::sync::mpsc::channel::<bool>();
+            let (clip_tx, clip_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
             let play = config.post_capture.play_sound;
             let show = config.ui.show_notifications;
             let path = do_save_async(
                 image.clone(),
                 hdr_bitmap,
                 app.clone(),
-                Box::new(move |path| {
-                    let clipboard_ok = clip_rx.recv().unwrap_or(false);
+                Box::new(move |path, hdr_status| {
+                    let copy_result = clip_rx.recv().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("clipboard operation didn't finish"))
+                    });
                     Sound::Screenshot.play_if_enabled(play);
                     if show {
-                        let title = if clipboard_ok {
-                            "Capture saved + copied"
-                        } else {
-                            "Capture saved (clipboard busy)"
-                        };
-                        let _ = show_notification(title, &path.to_string_lossy());
+                        let path = path.to_string_lossy();
+                        match copy_result {
+                            Ok(()) => {
+                                show_capture_notice("Capture saved + copied", &path, hdr_status);
+                            }
+                            Err(error) => {
+                                let body = format!(
+                                    "Couldn't copy capture to the clipboard: {error:#}\n{path}"
+                                );
+                                show_capture_notice("Capture saved (not copied)", &body, hdr_status);
+                            }
+                        }
                     }
                 }),
             );
-            let clipboard_ok = do_clipboard().is_ok();
+            let copy_result = do_clipboard();
             drop(image);
-            let _ = clip_tx.send(clipboard_ok);
+            let _ = clip_tx.send(copy_result);
             Ok(Some(path?))
         }
         TaskPostAction::Upload => {
-            let history_path = do_save_to_history_async(image.clone(), hdr_bitmap, app.clone());
+            let notice = (config.ui.show_notifications && hdr_bitmap.is_some())
+                .then(|| Arc::new(HistoryCaptureNotice::default()));
+            let history_path =
+                do_save_to_history_async(image.clone(), hdr_bitmap, app.clone(), notice.clone());
             let (result, destination) = do_upload(image)?;
             finish_upload(app, &config, &result, destination, history_path.as_deref());
             Sound::Upload.play_if_enabled(config.post_capture.play_sound);
-            if config.ui.show_notifications {
+            if let Some(notice) = notice {
+                notice.action_finished("Uploaded", result.url, history_path.is_some());
+            } else if config.ui.show_notifications {
                 let _ = show_notification("Uploaded", &result.url);
             }
             Ok(history_path)
@@ -1205,7 +1442,7 @@ pub fn trigger_task(app: &AppHandle, task_id: &str) {
             let state = app_state();
             let show = state.config.lock().unwrap().ui.show_notifications;
             if show {
-                let _ = show_notification(&format!("Task '{}' failed", task_label), &e.to_string());
+                show_capture_failure(&format!("Task '{}' failed", task_label), &e.to_string(), &e);
             }
         }
     });

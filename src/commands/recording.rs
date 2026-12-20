@@ -834,37 +834,78 @@ fn check_recording_source(
     Ok((kind, start, duration))
 }
 
-/// run ffmpeg with `args` writing `out`, removing a failed or empty output
-fn run_ffmpeg_to(out: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
-    let output = crate::recording::ffmpeg_command()
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(out);
-            anyhow::anyhow!("failed to launch ffmpeg: {e}")
-        })?;
+fn run_ffmpeg_to(
+    src: &str,
+    suffix: &str,
+    ext: &str,
+    args_for_output: impl FnOnce(&str) -> Vec<String>,
+) -> anyhow::Result<PathBuf> {
+    run_ffmpeg_to_with(src, suffix, ext, |staged| {
+        crate::recording::ffmpeg_command()
+            .args(args_for_output(&staged.to_string_lossy()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+    })
+}
+
+// Encode on the same filesystem but not under a finished filename. The
+// temporary directory owns any incomplete output, including failed launches.
+fn run_ffmpeg_to_with(
+    src: &str,
+    suffix: &str,
+    ext: &str,
+    launch: impl FnOnce(&std::path::Path) -> std::io::Result<std::process::Output>,
+) -> anyhow::Result<PathBuf> {
+    let source = std::path::Path::new(src);
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let parent = source
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".capscr-export-")
+        .tempdir_in(parent)
+        .map_err(|e| anyhow::anyhow!("couldn't stage recording output: {e}"))?;
+    // FFmpeg infers the container format from the extension. The stage must
+    // have the same extension as the finished file.
+    let mut staged = tempfile::TempPath::try_from_path(stage.path().join(format!("output.{ext}")))?;
+    let output = launch(&staged).map_err(|e| anyhow::anyhow!("failed to launch ffmpeg: {e}"))?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(out);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail = stderr.trim().lines().last().unwrap_or("ffmpeg error");
         anyhow::bail!("ffmpeg failed: {tail}");
     }
-    if std::fs::metadata(out).map_or(true, |m| m.len() == 0) {
-        let _ = std::fs::remove_file(out);
+    if !std::fs::metadata(&staged).is_ok_and(|m| m.is_file() && m.len() > 0) {
         anyhow::bail!("ffmpeg produced no output file");
     }
-    Ok(())
-}
 
-/// `<stem><suffix>.<ext>` next to the source, numbered when that name is taken
-fn sibling_output(src: &str, suffix: &str, ext: &str) -> std::path::PathBuf {
-    let src = std::path::Path::new(src);
-    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
-    let parent = src.parent().unwrap_or_else(|| std::path::Path::new("."));
-    crate::clipboard::get_unique_filepath(&parent.join(format!("{stem}{suffix}.{ext}")))
+    // Leave an existing destination intact even when another export claims
+    // the same name while FFmpeg is running. Publish only once the child exits
+    // successfully, using a no-clobber operation rather than a preflight check.
+    let candidates = (0..1000)
+        .map(|number| {
+            if number == 0 {
+                format!("{stem}{suffix}.{ext}")
+            } else {
+                format!("{stem}{suffix}_{number}.{ext}")
+            }
+        })
+        .chain(std::iter::once_with(|| {
+            format!("{stem}{suffix}_{}.{ext}", uuid::Uuid::new_v4().as_simple())
+        }));
+    for name in candidates {
+        let dest = parent.join(name);
+        match staged.persist_noclobber(&dest) {
+            Ok(()) => return Ok(dest),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.path;
+            }
+            Err(error) => anyhow::bail!("couldn't publish recording output: {}", error.error),
+        }
+    }
+    anyhow::bail!("couldn't find an unused name for the recording output");
 }
 
 async fn run_recording_job(
@@ -898,13 +939,10 @@ pub async fn trim_recording(
             RecordingKind::Mp4 => "mp4",
             RecordingKind::Gif => "gif",
         };
-        let out = sibling_output(src, "_trim", ext);
-        let out_str = out.to_string_lossy().into_owned();
-        run_ffmpeg_to(
-            &out,
-            &build_trim_args(kind, src, &out_str, start, duration, fast),
-        )?;
-        Ok(out_str)
+        let out = run_ffmpeg_to(src, "_trim", ext, |staged| {
+            build_trim_args(kind, src, staged, start, duration, fast)
+        })?;
+        Ok(out.to_string_lossy().into_owned())
     })
     .await
 }
@@ -923,13 +961,10 @@ pub async fn export_gif(
         if kind != RecordingKind::Mp4 {
             anyhow::bail!("only an mp4 recording can be exported as a gif");
         }
-        let out = sibling_output(src, "", "gif");
-        let out_str = out.to_string_lossy().into_owned();
-        run_ffmpeg_to(
-            &out,
-            &build_gif_export_args(src, &out_str, start, duration, fps, max_width),
-        )?;
-        Ok(out_str)
+        let out = run_ffmpeg_to(src, "", "gif", |staged| {
+            build_gif_export_args(src, staged, start, duration, fps, max_width)
+        })?;
+        Ok(out.to_string_lossy().into_owned())
     })
     .await
 }
@@ -1056,6 +1091,113 @@ fn apply_gif_post_action(
         TaskPostAction::SaveFile | TaskPostAction::DoNothing | TaskPostAction::CopyText => {
             // already saved to disk; nothing further
         }
+    }
+}
+
+#[cfg(test)]
+mod recording_output_tests {
+    use super::*;
+    use std::{
+        fs, io,
+        process::{ExitStatus, Output},
+    };
+
+    fn mock_child(code: i32, stderr: &[u8]) -> Output {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(code << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code as u32)
+        };
+        Output {
+            status,
+            stdout: vec![],
+            stderr: stderr.to_vec(),
+        }
+    }
+
+    #[test]
+    fn successful_trim_does_not_replace_preexisting_or_concurrent_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        fs::write(&src, b"source").unwrap();
+        let first = dir.path().join("clip_trim.mp4");
+        fs::write(&first, b"previous").unwrap();
+        let concurrent = dir.path().join("clip_trim_1.mp4");
+        let output = run_ffmpeg_to_with(src.to_str().unwrap(), "_trim", "mp4", |staged| {
+            assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("mp4"));
+            assert_eq!(staged.parent().unwrap().parent().unwrap(), dir.path());
+            assert!(!concurrent.exists());
+            assert!(!dir.path().join("clip_trim_2.mp4").exists());
+            fs::write(staged, b"mock encoded MP4")?;
+            fs::write(&concurrent, b"other export")?;
+            Ok(mock_child(0, b""))
+        })
+        .unwrap();
+        assert_eq!(output, dir.path().join("clip_trim_2.mp4"));
+        assert_eq!(fs::read(output).unwrap(), b"mock encoded MP4");
+        assert_eq!(fs::read(src).unwrap(), b"source");
+        assert_eq!(fs::read(first).unwrap(), b"previous");
+        assert_eq!(fs::read(concurrent).unwrap(), b"other export");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn successful_gif_export_uses_original_name_when_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        fs::write(&src, b"source").unwrap();
+        let output = run_ffmpeg_to_with(src.to_str().unwrap(), "", "gif", |staged| {
+            assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("gif"));
+            assert!(!dir.path().join("clip.gif").exists());
+            fs::write(staged, b"mock encoded GIF")?;
+            Ok(mock_child(0, b""))
+        })
+        .unwrap();
+        assert_eq!(output, dir.path().join("clip.gif"));
+        assert_eq!(fs::read(output).unwrap(), b"mock encoded GIF");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_or_interrupted_child_cleans_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        fs::write(&src, b"source").unwrap();
+        let previous = dir.path().join("clip.gif");
+        fs::write(&previous, b"existing GIF").unwrap();
+        let error = run_ffmpeg_to_with(src.to_str().unwrap(), "", "gif", |staged| {
+            fs::write(staged, b"partial GIF")?;
+            Ok(mock_child(1, b"mock interrupted\noperation interrupted\n"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ffmpeg failed: operation interrupted");
+        assert_eq!(fs::read(src).unwrap(), b"source");
+        assert_eq!(fs::read(previous).unwrap(), b"existing GIF");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn launch_error_and_empty_output_leave_no_finished_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        fs::write(&src, b"source").unwrap();
+        let error = run_ffmpeg_to_with(src.to_str().unwrap(), "_trim", "mp4", |_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert!(error.to_string().starts_with("failed to launch ffmpeg:"));
+        let error = run_ffmpeg_to_with(src.to_str().unwrap(), "_trim", "mp4", |staged| {
+            fs::write(staged, [])?;
+            Ok(mock_child(0, b""))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ffmpeg produced no output file");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
 

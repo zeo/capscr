@@ -870,15 +870,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 fn on_tray_menu(app: &AppHandle, id: &str) {
     use commands::CaptureModeArg;
     use config::TaskPostAction;
-    let spawn_capture = |mode: CaptureModeArg, post: TaskPostAction| {
-        let app = app.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = commands::run_capture_pipeline(mode, post, &app) {
-                tracing::warn!("tray capture failed: {e}");
-                commands::emit_error(&app, "capture", &e.to_string());
-            }
-        });
-    };
+    let spawn_capture = |mode, post| commands::spawn_screenshot(mode, post, app.clone());
     // route by id. dynamic-id items (recent_upload_*) are matched by
     // prefix below so the static-arm part stays compact.
     match id {
@@ -1407,17 +1399,8 @@ fn dispatch_jump(app: &AppHandle, kind: Option<&str>) {
         commands::open_hub_window(app);
         return;
     };
-    let app_clone = app.clone();
-    let spawn_capture = move |mode: CaptureModeArg| {
-        std::thread::spawn(move || {
-            if let Err(e) =
-                commands::run_capture_pipeline(mode, TaskPostAction::Clipboard, &app_clone)
-            {
-                tracing::warn!("jump-list capture failed: {e}");
-                commands::emit_error(&app_clone, "capture", &e.to_string());
-            }
-        });
-    };
+    let spawn_capture =
+        |mode| commands::spawn_screenshot(mode, TaskPostAction::Clipboard, app.clone());
     match kind {
         "region" => spawn_capture(CaptureModeArg::Region),
         "window" => spawn_capture(CaptureModeArg::Window),

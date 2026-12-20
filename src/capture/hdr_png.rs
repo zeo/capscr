@@ -13,11 +13,11 @@
 // ScRgb (float linear) would need a per-pixel matrix + PQ-encode pass before
 // quantising to u16; until then those sources take the tonemapped SDR path.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use png::chunk::ChunkType;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::hdr::HdrFormat;
 
@@ -57,10 +57,14 @@ pub enum HdrTransfer {
 /// back to the SDR-only path without surprises.
 pub fn encode_hdr_png(path: &Path, bitmap: &HdrBitmap, transfer: HdrTransfer) -> Result<()> {
     match bitmap.format {
-        HdrFormat::Hdr10 => match transfer {
-            HdrTransfer::Pq => encode_hdr10_png(path, bitmap),
-            HdrTransfer::Hlg => encode_hdr10_as_hlg_png(path, bitmap),
-        },
+        HdrFormat::Hdr10 => write_hdr_atomically(
+            path,
+            |output| match transfer {
+                HdrTransfer::Pq => encode_hdr10_png(output, bitmap),
+                HdrTransfer::Hlg => encode_hdr10_as_hlg_png(output, bitmap),
+            },
+            |from, to| fs::rename(from, to),
+        ),
         HdrFormat::ScRgb => Err(anyhow!(
             "scRGB HDR encoding not supported (needs matrix + PQ pass); falling back to SDR"
         )),
@@ -68,6 +72,49 @@ pub fn encode_hdr_png(path: &Path, bitmap: &HdrBitmap, transfer: HdrTransfer) ->
             "encode_hdr_png called with SDR bitmap — programmer error"
         )),
     }
+}
+
+// Keep the target unchanged until a complete PNG has been flushed under a
+// sibling name. A guard cleans up a failed encode or replacement attempt.
+struct StagedHdrFile {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for StagedHdrFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_hdr_atomically(
+    dest: &Path,
+    encode: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let path = dest.with_file_name(format!(
+        ".capscr-hdr-{}.tmp",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .context("couldn't stage HDR sidecar")?;
+    let mut staged = StagedHdrFile {
+        path,
+        committed: false,
+    };
+    {
+        let mut output = BufWriter::new(file);
+        encode(&mut output)?;
+        output.flush().context("couldn't flush HDR sidecar")?;
+    } // Close the handle before replacement, including on Windows.
+    replace(&staged.path, dest).context("couldn't replace HDR sidecar")?;
+    staged.committed = true;
+    Ok(())
 }
 
 #[allow(clippy::uninit_vec)]
@@ -104,20 +151,19 @@ fn packed_hdr10_words(bitmap: &HdrBitmap) -> Result<impl Iterator<Item = u32> + 
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
 }
 
-fn encode_hdr10_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
+fn encode_hdr10_png(output: &mut impl Write, bitmap: &HdrBitmap) -> Result<()> {
     // BT.2020 (9), PQ (16), identity matrix (0), full range (1).
-    write_hdr10_rows(path, bitmap, [9, 16, 0, 1], unpack_rgb10a2)
+    write_hdr10_rows(output, bitmap, [9, 16, 0, 1], unpack_rgb10a2)
 }
 
 fn write_hdr10_rows(
-    path: &Path,
+    output: &mut impl Write,
     bitmap: &HdrBitmap,
     cicp: [u8; 4],
     expand: impl Fn(u32) -> [u16; 4],
 ) -> Result<()> {
     let mut words = packed_hdr10_words(bitmap)?;
-    let file = File::create(path)?;
-    let mut enc = png::Encoder::new(BufWriter::new(file), bitmap.width, bitmap.height);
+    let mut enc = png::Encoder::new(output, bitmap.width, bitmap.height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Sixteen);
     let mut writer = enc.write_header()?;
@@ -147,7 +193,7 @@ fn write_hdr10_rows(
 //      reference HDR white
 //   3. HLG OETF: encode linear E -> non-linear E' per BT.2100 / ARIB STD-B67
 //   4. quantise back to u16, write 16-bit RGBA PNG, attach cICP 9/18/0/1
-fn encode_hdr10_as_hlg_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
+fn encode_hdr10_as_hlg_png(output: &mut impl Write, bitmap: &HdrBitmap) -> Result<()> {
     // HDR10 has exactly 1024 channel codes. Widen each code with the same
     // bit replication as the PQ writer before applying the transfer function.
     let pq_to_hlg: [u16; 1024] = std::array::from_fn(|level| {
@@ -163,7 +209,7 @@ fn encode_hdr10_as_hlg_png(path: &Path, bitmap: &HdrBitmap) -> Result<()> {
     });
 
     // BT.2020 (9), HLG / ARIB STD-B67 (18), identity matrix (0), full range (1).
-    write_hdr10_rows(path, bitmap, [9, 18, 0, 1], |word| {
+    write_hdr10_rows(output, bitmap, [9, 18, 0, 1], |word| {
         let [r, g, b] = [0, 10, 20].map(|shift| pq_to_hlg[((word >> shift) & 0x3ff) as usize]);
         [r, g, b, unpack_rgb10a2(word)[3]]
     })
@@ -256,6 +302,88 @@ fn parse_cicp(mut reader: impl Read + Seek) -> Option<CicpInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_sidecar_encode_keeps_existing_target_and_cleans_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("frame.hdr.png");
+        fs::write(&dest, b"prior HDR").unwrap();
+
+        let error = write_hdr_atomically(
+            &dest,
+            |output| {
+                output.write_all(b"partial output")?;
+                output.flush()?;
+                assert_eq!(fs::read(&dest)?, b"prior HDR");
+                assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+                anyhow::bail!("mock partial encode");
+            },
+            |_, _| panic!("must not replace HDR sidecar after encoding fails"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "mock partial encode");
+        assert_eq!(fs::read(&dest).unwrap(), b"prior HDR");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn partial_sidecar_encode_does_not_create_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("frame.hdr.png");
+        assert!(write_hdr_atomically(
+            &dest,
+            |output| {
+                output.write_all(b"partial output")?;
+                anyhow::bail!("mock partial encode");
+            },
+            |from, to| fs::rename(from, to),
+        )
+        .is_err());
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn complete_sidecar_replaces_old_target_only_after_flush() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("frame.hdr.png");
+        fs::write(&dest, b"prior HDR").unwrap();
+        write_hdr_atomically(
+            &dest,
+            |output| {
+                output.write_all(b"complete HDR")?;
+                assert_eq!(fs::read(&dest)?, b"prior HDR");
+                Ok(())
+            },
+            |from, to| {
+                assert_eq!(from.parent(), to.parent());
+                assert_eq!(fs::read(from)?, b"complete HDR");
+                fs::rename(from, to)
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"complete HDR");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_sidecar_replace_keeps_old_target_and_cleans_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("frame.hdr.png");
+        fs::write(&dest, b"prior HDR").unwrap();
+        let error = write_hdr_atomically(
+            &dest,
+            |output| Ok(output.write_all(b"complete HDR")?),
+            |from, _| {
+                assert_eq!(fs::read(from)?, b"complete HDR");
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "couldn't replace HDR sidecar");
+        assert_eq!(fs::read(&dest).unwrap(), b"prior HDR");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn cicp_probe_stops_at_image_data() {
