@@ -1,5 +1,5 @@
 import { createSignal, For, onCleanup, Show } from "solid-js";
-import { listen, type Unlisten } from "../host";
+import { listen } from "../host";
 import { X } from "../icons";
 import {
   splitHotkey,
@@ -7,6 +7,7 @@ import {
   META_LABEL,
 } from "../keys";
 import { api } from "../api";
+import { createHotkeyCaptureCoordinator, type HotkeyCaptureAttempt } from "./hotkeyCaptureSession";
 
 interface Props {
   value: string;
@@ -19,6 +20,12 @@ interface CapturedPayload {
   mods: number;
   hotkey: string;
 }
+
+const beginCapture = createHotkeyCaptureCoordinator<CapturedPayload>({
+  subscribe: (receive) => listen<CapturedPayload>("capscr://hotkey-captured", (event) => receive(event.payload)),
+  arm: api.startHotkeyCapture,
+  disarm: api.cancelHotkeyCapture,
+});
 
 const RISKY_BARE_OK = new Set([
   "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12",
@@ -41,12 +48,15 @@ export function HotkeyInput(props: Props) {
   const [capturing, setCapturing] = createSignal(false);
   const [warning, setWarning] = createSignal<string | null>(null);
 
-  let unlisten: Unlisten | null = null;
+  let session: HotkeyCaptureAttempt<CapturedPayload> | null = null;
+  let disposed = false;
   let escHandler: ((e: KeyboardEvent) => void) | null = null;
   let mousedownHandler: ((e: MouseEvent) => void) | null = null;
 
-  const stop = () => {
-    if (unlisten) { unlisten(); unlisten = null; }
+  const stop = () => session?.stop();
+
+  const stopped = () => {
+    session = null;
     if (escHandler) {
       window.removeEventListener("keydown", escHandler, true);
       escHandler = null;
@@ -55,106 +65,94 @@ export function HotkeyInput(props: Props) {
       window.removeEventListener("mousedown", mousedownHandler, true);
       mousedownHandler = null;
     }
-    void api.cancelHotkeyCapture().catch(() => {});
     setCapturing(false);
   };
 
-  const accept = (payload: CapturedPayload) => {
+  const accept = (payload: CapturedPayload, attempt: HotkeyCaptureAttempt<CapturedPayload>) => {
     const stripped = payload.hotkey.split("+").pop() ?? payload.hotkey;
-    const hasModifier = payload.mods !== 0;
-    if (!hasModifier && !RISKY_BARE_OK.has(stripped)) {
+    if (payload.mods === 0 && !RISKY_BARE_OK.has(stripped)) {
       setWarning(
         `${payload.hotkey} would steal that key from every app — add a modifier (Ctrl / Alt / Shift / ${META_LABEL}).`,
       );
-      // re-arm for another attempt
-      void api.startHotkeyCapture().catch((e) => {
-        setWarning(String(e));
-        stop();
-      });
+      attempt.rearm();
       return;
     }
+    attempt.stop();
     props.onChange(payload.hotkey);
-    stop();
   };
 
-  const begin = async () => {
-    if (capturing() || props.disabled) return;
+  const begin = () => {
+    if (capturing() || props.disabled || disposed) return;
     setWarning(null);
+    // Reserve the control synchronously, including while the listener and
+    // native arm request are still pending.
+    setCapturing(true);
+    const attempt = beginCapture({
+      receive: accept,
+      failed: (error) => setWarning(String(error)),
+      stopped,
+    });
+    session = attempt;
 
-    try {
-      unlisten = await listen<CapturedPayload>(
-        "capscr://hotkey-captured",
-        (e) => accept(e.payload),
-      );
-      await api.startHotkeyCapture();
-      setCapturing(true);
-    } catch (e) {
-      setWarning(String(e));
-      stop();
-      return;
-    }
-
-    // browser-side key capturing and Esc/Backspace handling — this acts as
-    // a robust fallback when the application has focus, because Windows
-    // conflicts and prioritizes the webview's raw input over global low-level
-    // hooks when the window is in the foreground.
+    // The browser fallback shares the same ownership as the native event.
+    // Escape can cancel setup; other keys only consume events once armed.
     escHandler = (e: KeyboardEvent) => {
-      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      const bare = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+      if (e.code === "Escape" && bare) {
         e.preventDefault();
         e.stopPropagation();
         stop();
-      } else if (e.code === "Backspace" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      } else if (e.code === "Backspace" && bare) {
         e.preventDefault();
         e.stopPropagation();
+        stop();
         props.onChange("");
-        stop();
       } else {
         const parsed = eventToHotkey(e);
-        if (parsed) {
+        if (parsed && attempt.receive({
+          vk: 0,
+          mods: parsed.modifiers.length,
+          hotkey: parsed.combined,
+        })) {
           e.preventDefault();
           e.stopPropagation();
-          accept({
-            vk: 0,
-            mods: parsed.modifiers.length,
-            hotkey: parsed.combined,
-          });
         }
       }
     };
     window.addEventListener("keydown", escHandler, true);
 
     mousedownHandler = (e: MouseEvent) => {
-      // 3 is back (Mouse4), 4 is forward (Mouse5)
-      if (e.button === 3 || e.button === 4) {
+      // 3 is back (Mouse4), 4 is forward (Mouse5).
+      if (e.button !== 3 && e.button !== 4) return;
+      const modifiers: string[] = [];
+      if (e.ctrlKey) modifiers.push("Ctrl");
+      if (e.altKey) modifiers.push("Alt");
+      if (e.shiftKey) modifiers.push("Shift");
+      if (e.metaKey) modifiers.push("Win");
+      const btnName = e.button === 3 ? "Mouse4" : "Mouse5";
+      const combined = [...modifiers, btnName].join("+");
+      if (attempt.receive({
+        vk: e.button === 3 ? 0x05 : 0x06,
+        mods: modifiers.length,
+        hotkey: combined,
+      })) {
         e.preventDefault();
         e.stopPropagation();
-
-        const modifiers: string[] = [];
-        if (e.ctrlKey) modifiers.push("Ctrl");
-        if (e.altKey) modifiers.push("Alt");
-        if (e.shiftKey) modifiers.push("Shift");
-        if (e.metaKey) modifiers.push("Win");
-
-        const btnName = e.button === 3 ? "Mouse4" : "Mouse5";
-        const combined = modifiers.length > 0 ? `${modifiers.join("+")}+${btnName}` : btnName;
-
-        accept({
-          vk: e.button === 3 ? 0x05 : 0x06,
-          mods: modifiers.length,
-          hotkey: combined,
-        });
       }
     };
     window.addEventListener("mousedown", mousedownHandler, true);
   };
 
-  onCleanup(() => stop());
+  onCleanup(() => {
+    disposed = true;
+    stop();
+  });
 
   const clear = (e: MouseEvent) => {
     e.stopPropagation();
+    stop();
     props.onChange("");
     setWarning(null);
-    if (capturing()) stop();
   };
 
   return (
