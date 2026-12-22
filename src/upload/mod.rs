@@ -518,8 +518,7 @@ impl ImageUploader {
     fn encode_png(image: &RgbaImage, limit: usize) -> Result<UploadData> {
         use std::io::{self, Write};
 
-        // Keep the normal PNG compressor, including its fallback to stored
-        // data. Once the encoded image can't fit, count the remaining writes
+        // Once the encoded image can't fit, count the remaining writes
         // (including the trailer) without copying a doomed IDAT into a Vec.
         struct PngSink {
             bytes: Cursor<Vec<u8>>,
@@ -547,7 +546,7 @@ impl ImageUploader {
             total: 0,
             limit: limit as u64,
         };
-        image.write_with_encoder(image::codecs::png::PngEncoder::new(&mut sink))?;
+        crate::clipboard::write_png(&mut sink, image)?;
         Ok(if sink.total > sink.limit {
             UploadData::TooLarge(sink.total)
         } else {
@@ -2265,11 +2264,8 @@ mod tests {
             seed ^= seed << 5;
             image::Rgba(seed.to_le_bytes())
         });
-        let mut reference = Cursor::new(Vec::new());
-        frame
-            .write_to(&mut reference, image::ImageFormat::Png)
-            .unwrap();
-        let expected = reference.into_inner();
+        let mut expected = Vec::new();
+        crate::clipboard::write_png(&mut expected, &frame).unwrap();
         let size = expected.len();
         for limit in [
             0,
@@ -2307,7 +2303,11 @@ mod tests {
             let new = ImageUploader::encode_png(&frame, MAX_UPLOAD_SIZE)
                 .and_then(UploadData::into_checked);
             match old {
-                Ok(()) => assert_eq!(new.unwrap(), reference.into_inner()),
+                Ok(()) => {
+                    let decoded = image::load_from_memory(&new.unwrap()).unwrap().into_rgba8();
+                    assert_eq!(decoded.dimensions(), (w, h));
+                    assert_eq!(decoded.as_raw()[..], frame.as_raw()[..(w * h * 4) as usize]);
+                }
                 Err(e) => assert_eq!(new.unwrap_err().to_string(), e.to_string()),
             }
         }

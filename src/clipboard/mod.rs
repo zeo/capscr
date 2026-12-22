@@ -378,17 +378,56 @@ pub(crate) fn save_staged_image(
     use crate::config::ImageFormat;
 
     let encoder = match format {
-        ImageFormat::Png => image::ImageFormat::Png,
         ImageFormat::Gif => image::ImageFormat::Gif,
         ImageFormat::Webp => image::ImageFormat::WebP,
         ImageFormat::Bmp => image::ImageFormat::Bmp,
         ImageFormat::Avif => image::ImageFormat::Avif,
-        // These already use explicit, quality-aware encoders.
-        ImageFormat::Jpeg | ImageFormat::Jxl => return save_image(image, path, format, quality),
+        // these already name their encoder
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Jxl => {
+            return save_image(image, path, format, quality);
+        }
     };
     prepare_image_save(image, path)?;
     image.save_with_format(path, encoder)?;
     Ok(())
+}
+
+// image's default png preset only run-length encodes zeros, so repeated text and
+// textures cost the same every time; a low deflate level also matches earlier bytes
+pub(crate) fn write_png(
+    writer: impl std::io::Write,
+    image: &RgbaImage,
+) -> std::result::Result<(), png::EncodingError> {
+    use std::io::Write;
+
+    let opaque = image.pixels().all(|pixel| pixel[3] == u8::MAX);
+    let mut encoder = png::Encoder::new(writer, image.width(), image.height());
+    encoder.set_color(if opaque {
+        png::ColorType::Rgb
+    } else {
+        png::ColorType::Rgba
+    });
+    encoder.set_deflate_compression(png::DeflateCompression::Level(3));
+    encoder.set_filter(png::Filter::Adaptive);
+    let mut writer = encoder.write_header()?;
+    let mut stream = writer.stream_writer_with_size(64 * 1024)?;
+    let mut rgb = vec![[0; 3]; if opaque { image.width() as usize } else { 0 }];
+    for row in image
+        .as_raw()
+        .chunks_exact(image.width() as usize * 4)
+        .take(image.height() as usize)
+    {
+        if opaque {
+            for (rgb, [r, g, b, _]) in rgb.iter_mut().zip(row.as_chunks().0) {
+                *rgb = [*r, *g, *b];
+            }
+            stream.write_all(rgb.as_flattened())?;
+        } else {
+            stream.write_all(row)?;
+        }
+    }
+    stream.finish()?;
+    writer.finish()
 }
 
 fn write_jpeg(
@@ -424,7 +463,7 @@ pub fn save_image<P: AsRef<Path>>(
 
     match format {
         crate::config::ImageFormat::Png => {
-            image.save(path)?;
+            write_png(std::fs::File::create(path)?, image)?;
         }
         crate::config::ImageFormat::Jpeg => {
             let quality = quality.min(100);
@@ -581,6 +620,40 @@ mod tests {
             matches!(error, image::ImageError::IoError(e) if e.kind() == io::ErrorKind::StorageFull)
         );
         assert_eq!(output.0, 1);
+    }
+
+    #[test]
+    fn png_keeps_every_pixel_and_drops_only_opaque_alpha() {
+        for alpha in [255, 254] {
+            let mut image = RgbaImage::from_fn(37, 23, |x, y| {
+                image::Rgba([(x * 7) as u8, (y * 11) as u8, (x ^ y) as u8, 255])
+            });
+            image.put_pixel(36, 22, image::Rgba([1, 2, 3, alpha]));
+            let mut png = Vec::new();
+            write_png(&mut png, &image).unwrap();
+            let decoded = image::load_from_memory(&png).unwrap();
+            assert_eq!(decoded.color().has_alpha(), alpha != 255);
+            assert_eq!(decoded.into_rgba8(), image);
+
+            let mut full = vec![0; png.len() - 1];
+            assert!(write_png(full.as_mut_slice(), &image).is_err());
+        }
+    }
+
+    #[test]
+    fn png_matches_repeated_textures() {
+        let mut seed = 123u32;
+        let tile = RgbaImage::from_fn(16, 16, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgba([r, g, b, 255])
+        });
+        let image = RgbaImage::from_fn(640, 480, |x, y| *tile.get_pixel(x % 16, y % 16));
+        let mut png = Vec::new();
+        write_png(&mut png, &image).unwrap();
+        assert!(png.len() < 640 * 480 * 3 / 20, "{} bytes", png.len());
     }
 
     #[test]
