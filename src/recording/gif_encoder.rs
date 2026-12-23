@@ -1130,6 +1130,15 @@ impl GifRecorder {
                         if unchanged {
                             consecutive_dupes += 1;
                             if consecutive_dupes < 30 {
+                                if let Some(FrameSink::Mp4 { streamer, .. }) =
+                                    sink.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                                {
+                                    let at = clock.active(start_time, frame_start);
+                                    if let Err(e) = streamer.hold(at) {
+                                        tracing::error!("mp4 stream write failed: {e}");
+                                        break StopReason::EncoderFailed;
+                                    }
+                                }
                                 let elapsed = frame_start.elapsed();
                                 if elapsed < frame_duration {
                                     thread::sleep(frame_duration - elapsed);

@@ -9,6 +9,10 @@ use std::time::Duration;
 use super::gif_encoder::find_ffmpeg;
 use crate::config::VideoEncoder;
 
+// ffmpeg encodes a held frame's repeats when the next frame arrives, and capture
+// waits on the pipe meanwhile, so a hold goes out in spans this short
+const HOLD_SPAN: Duration = Duration::from_millis(150);
+
 // encodes the recording as it happens: frames go straight into a live ffmpeg
 // child, so an hour-long capture costs one frame of RAM and saving is a remux
 // instead of a full re-encode. ffmpeg spawns lazily on the first frame because
@@ -72,6 +76,18 @@ impl Mp4Streamer {
         Ok(())
     }
 
+    /// the last pushed frame is still on screen at this time
+    pub fn hold(&mut self, at: Duration) -> Result<()> {
+        if let Some((image, since)) = self.pending.take() {
+            let due = at.saturating_sub(since) >= HOLD_SPAN;
+            if due {
+                self.write_span(&image, since, at)?;
+            }
+            self.pending = Some((image, if due { at } else { since }));
+        }
+        Ok(())
+    }
+
     /// flushes the pending frame through capture_end and returns the video-only temp file
     pub fn finish(&mut self, capture_end: Option<Duration>) -> Result<PathBuf> {
         if let Some((img, at)) = self.pending.take() {
@@ -81,7 +97,7 @@ impl Mp4Streamer {
             self.write_span(&img, at, end)?;
             if self.frames_written == 0 {
                 // sub-tick recording: still emit one frame so the file is valid
-                self.write_raw(&img, 1)?;
+                self.write_frame(&img, 1)?;
             }
         }
         drop(self.stdin.take());
@@ -109,19 +125,14 @@ impl Mp4Streamer {
             self.encoder = VideoEncoder::Software;
         }
 
+        let pix_fmt = match self.encoder {
+            VideoEncoder::Qsv | VideoEncoder::Amf => "nv12",
+            _ => "yuv420p",
+        };
         let mut child = ffmpeg_command()
-            .args([
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{}x{}", self.width, self.height),
-                "-r",
-                &self.fps.to_string(),
-                "-i",
-                "-",
-            ])
+            .args(["-f", "matroska", "-i", "-"])
+            // convert before repeating, so a held frame is converted once
+            .args(["-vf", &format!("format={pix_fmt},fps={}", self.fps)])
             .args(encoder_args(self.encoder, self.crf))
             .arg("-y")
             .arg(&self.temp_path)
@@ -130,13 +141,13 @@ impl Mp4Streamer {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| anyhow!("Failed to spawn ffmpeg: {}", e))?;
-        self.stdin = Some(
-            child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow!("Failed to open ffmpeg stdin"))?,
-        );
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Failed to open ffmpeg stdin"))?;
         self.child = Some(child);
+        stdin.write_all(&stream_header(self.width, self.height))?;
+        self.stdin = Some(stdin);
         Ok(())
     }
 
@@ -157,10 +168,12 @@ impl Mp4Streamer {
         if slot == 0 {
             return Ok(());
         }
-        self.write_raw(image, slot)
+        self.write_frame(image, slot)
     }
 
-    fn write_raw(&mut self, image: &RgbaImage, repeats: u64) -> Result<()> {
+    // the block carries its own duration, so a frame held for many ticks is
+    // piped once and repeated inside ffmpeg
+    fn write_frame(&mut self, image: &RgbaImage, ticks: u64) -> Result<()> {
         // only allocate when the frame actually needs resizing; the common case
         // (region already at the encoder's even-adjusted size) writes the frame's
         // own bytes instead of cloning a full width*height*4 buffer per frame
@@ -176,16 +189,20 @@ impl Mp4Streamer {
         } else {
             image.as_raw()
         };
+        let micros = |tick: u64| tick * 1_000_000 / self.fps as u64;
+        let (start, end) = (
+            micros(self.frames_written),
+            micros(self.frames_written + ticks),
+        );
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| anyhow!("ffmpeg stdin closed"))?;
-        for _ in 0..repeats {
-            stdin
-                .write_all(raw)
-                .map_err(|e| anyhow!("Failed to write to ffmpeg stdin: {}", e))?;
-        }
-        self.frames_written += repeats;
+        stdin
+            .write_all(&frame_header(start, end - start, raw.len()))
+            .and_then(|()| stdin.write_all(raw))
+            .map_err(|e| anyhow!("Failed to write to ffmpeg stdin: {}", e))?;
+        self.frames_written += ticks;
         Ok(())
     }
 }
@@ -201,6 +218,66 @@ impl Drop for Mp4Streamer {
         }
         let _ = std::fs::remove_file(&self.temp_path);
     }
+}
+
+fn ebml_head(id: &[u8], len: usize) -> Vec<u8> {
+    [id, &((1 << 56) | len as u64).to_be_bytes()].concat()
+}
+
+fn ebml(id: &[u8], body: &[u8]) -> Vec<u8> {
+    [&ebml_head(id, body.len()), body].concat()
+}
+
+fn ebml_uint(id: &[u8], value: u64) -> Vec<u8> {
+    ebml(id, &value.to_be_bytes())
+}
+
+// rawvideo carries no timestamps, so frames travel in a minimal matroska
+// stream: one uncompressed track with a microsecond clock
+fn stream_header(width: u32, height: u32) -> Vec<u8> {
+    let video = [
+        ebml_uint(&[0xb0], width.into()),
+        ebml_uint(&[0xba], height.into()),
+        // display unit "unknown" keeps ffmpeg from writing an aspect ratio
+        ebml_uint(&[0x54, 0xb2], 4),
+        ebml(&[0x2e, 0xb5, 0x24], b"RGBA"),
+    ]
+    .concat();
+    let track = [
+        ebml_uint(&[0xd7], 1),
+        ebml_uint(&[0x73, 0xc5], 1),
+        ebml_uint(&[0x83], 1),
+        ebml(&[0x22, 0xb5, 0x9c], b"und"),
+        ebml(&[0x86], b"V_UNCOMPRESSED"),
+        ebml(&[0xe0], &video),
+    ]
+    .concat();
+    [
+        ebml(&[0x1a, 0x45, 0xdf, 0xa3], &ebml(&[0x42, 0x82], b"matroska")),
+        // the segment size is all ones, meaning unknown
+        vec![
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ],
+        ebml(
+            &[0x15, 0x49, 0xa9, 0x66],
+            &ebml_uint(&[0x2a, 0xd7, 0xb1], 1000),
+        ),
+        ebml(&[0x16, 0x54, 0xae, 0x6b], &ebml(&[0xae], &track)),
+    ]
+    .concat()
+}
+
+// opens a cluster with a single block; the pixels follow it
+fn frame_header(start: u64, duration: u64, len: usize) -> Vec<u8> {
+    let time = ebml_uint(&[0xe7], start);
+    let duration = ebml_uint(&[0x9b], duration);
+    // track 1, no offset from the cluster time, no flags
+    let block = [ebml_head(&[0xa1], 4 + len), vec![0x81, 0, 0, 0]].concat();
+    let group_len = duration.len() + block.len() + len;
+    let group = ebml_head(&[0xa0], group_len);
+    let cluster_len = time.len() + group.len() + group_len;
+    let cluster = ebml_head(&[0x1f, 0x43, 0xb6, 0x75], cluster_len);
+    [cluster, time, group, duration, block].concat()
 }
 
 // constant-quality output args per encoder; the crf scale maps onto each
@@ -453,6 +530,65 @@ mod tests {
         assert_eq!(streamer.encoder, VideoEncoder::Software);
         let path = streamer.finish(None).unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    // average gray level of every frame in a video
+    fn frame_shades(path: &std::path::Path) -> Vec<u8> {
+        let output = ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-vf",
+                "scale=1:1:flags=area,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+
+    #[test]
+    fn held_frames_repeat_until_the_next_change() {
+        if !crate::recording::ffmpeg_or_skip("held_frames_repeat_until_the_next_change") {
+            return;
+        }
+        for fps in [7, 30, 60] {
+            // ticks each shade stays up; the last one ends the recording
+            let spans = [
+                (20u8, 1u64),
+                (120, 45),
+                (220, 2),
+                (60, 1),
+                (180, 13),
+                (100, 1),
+            ];
+            let mut streamer = Mp4Streamer::new(fps, 18, VideoEncoder::Software);
+            let at = |tick: u64| Duration::from_secs_f64(tick as f64 / fps as f64);
+            let mut tick = 0;
+            let mut expected = Vec::new();
+            for (shade, ticks) in spans {
+                let image = RgbaImage::from_pixel(64, 48, image::Rgba([shade, shade, shade, 255]));
+                streamer.push(Arc::new(image), at(tick)).unwrap();
+                for held in tick + 1..tick + ticks {
+                    streamer.hold(at(held)).unwrap();
+                }
+                tick += ticks;
+                expected.extend(std::iter::repeat_n(shade, ticks as usize));
+            }
+            let path = streamer.finish(Some(at(tick))).unwrap();
+            let shades = frame_shades(&path);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(shades.len(), expected.len(), "{fps} fps");
+            for (i, (got, want)) in shades.iter().zip(&expected).enumerate() {
+                assert!(
+                    got.abs_diff(*want) <= 6,
+                    "{fps} fps frame {i}: {got}, want {want}"
+                );
+            }
+        }
     }
 
     #[test]
