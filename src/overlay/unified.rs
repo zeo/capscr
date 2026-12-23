@@ -40,13 +40,13 @@ mod windows_impl {
             Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
             Graphics::Gdi::{
                 AlphaBlend, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen,
-                CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
-                GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint,
-                Rectangle as GdiRectangle, ReleaseDC, ScreenToClient, SelectObject, SetBkColor,
-                SetBkMode, SetTextColor, StretchBlt, TextOutW, AC_SRC_OVER, BITMAPINFO,
+                CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
+                GetMonitorInfoW, GetStockObject, GetUpdateRgn, InvalidateRect, MonitorFromPoint,
+                Rectangle as GdiRectangle, ReleaseDC, ScreenToClient, SelectClipRgn, SelectObject,
+                SetBkColor, SetBkMode, SetTextColor, StretchBlt, TextOutW, AC_SRC_OVER, BITMAPINFO,
                 BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC,
                 HOLLOW_BRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, OPAQUE, PAINTSTRUCT, PS_SOLID,
-                SRCCOPY, TRANSPARENT,
+                RGN_ERROR, SRCCOPY, TRANSPARENT,
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
@@ -74,6 +74,8 @@ mod windows_impl {
     const CLICK_THRESHOLD: i32 = 5;
     const MIN_SELECTION_SIZE: i32 = 5;
     const MAGNIFIER_SIZE: i32 = 120;
+    // more than "65535x65535" needs in the system font, 16 or 20 px high
+    const LABEL_BOUNDS: (i32, i32) = (240, 48);
     static MAGNIFIER_ZOOM: AtomicI32 = AtomicI32::new(8);
 
     // layered-window dim alpha (0=fully transparent, 255=fully opaque).
@@ -308,6 +310,8 @@ mod windows_impl {
     static HOVERED_WINDOW: AtomicU32 = AtomicU32::new(0);
     static CURSOR_X: AtomicI32 = AtomicI32::new(0);
     static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+    // the view the window shows once its pending paint has run
+    static VIEW: Mutex<Option<OverlayView>> = Mutex::new(None);
 
     #[derive(Debug, Clone)]
     struct CachedWindow {
@@ -551,6 +555,7 @@ mod windows_impl {
         WINDOW_SELECTED.store(0, Ordering::SeqCst);
         HOVERED_WINDOW.store(0, Ordering::SeqCst);
         PICKED_COLOR_SET.store(false, Ordering::SeqCst);
+        *recover_lock(&VIEW) = None;
 
         let windows = take_window_list();
         *WINDOW_LIST.lock().unwrap() = windows;
@@ -844,6 +849,380 @@ mod windows_impl {
         }
     }
 
+    // everything the overlay draws over the dimmed frame, in window coordinates.
+    // two equal views paint identical pixels
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct OverlayView {
+        // the selection or the hovered window, shown undimmed inside a border
+        lit: Option<RECT>,
+        labelled: bool,
+        cursor: Option<(i32, i32)>,
+        loupe: (i32, i32),
+        zoom: i32,
+    }
+
+    fn current_view() -> OverlayView {
+        let virt_x = VIRTUAL_X.load(Ordering::SeqCst);
+        let virt_y = VIRTUAL_Y.load(Ordering::SeqCst);
+        let width = SCREEN_WIDTH.load(Ordering::SeqCst);
+        let height = SCREEN_HEIGHT.load(Ordering::SeqCst);
+
+        let sx = START_X.load(Ordering::SeqCst);
+        let sy = START_Y.load(Ordering::SeqCst);
+        let ex = END_X.load(Ordering::SeqCst);
+        let mut ey = END_Y.load(Ordering::SeqCst);
+
+        if shift_held() {
+            let dy = ey - sy;
+            let w = (ex - sx).abs() as f64;
+            if let Some(target) = aspect_target(w, dy.abs() as f64) {
+                let sign_y = if dy >= 0 { 1 } else { -1 };
+                ey = sy + sign_y * (w / target).round() as i32;
+            }
+        }
+
+        let has_selection = DRAG_STARTED.load(Ordering::SeqCst)
+            && ((ex - sx).abs() > CLICK_THRESHOLD || (ey - sy).abs() > CLICK_THRESHOLD);
+        let labelled = MOUSE_DOWN.load(Ordering::SeqCst) || has_selection;
+        let lit = if labelled {
+            Some(RECT {
+                left: sx.min(ex),
+                top: sy.min(ey),
+                right: sx.max(ex),
+                bottom: sy.max(ey),
+            })
+        } else {
+            hovered_window_rect()
+        };
+
+        let screen_cursor = POINT {
+            x: CURSOR_X.load(Ordering::SeqCst),
+            y: CURSOR_Y.load(Ordering::SeqCst),
+        };
+        let (x, y) = (screen_cursor.x - virt_x, screen_cursor.y - virt_y);
+        // flip against the bounds of the monitor the cursor is
+        // on, not the whole virtual desktop, so the loupe never
+        // straddles a bezel onto a neighbouring monitor when
+        // the cursor nears a non-outermost monitor edge
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (mon_left, mon_top, mon_right, mon_bottom) = unsafe {
+            let hmon = MonitorFromPoint(screen_cursor, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                (
+                    mi.rcMonitor.left - virt_x,
+                    mi.rcMonitor.top - virt_y,
+                    mi.rcMonitor.right - virt_x,
+                    mi.rcMonitor.bottom - virt_y,
+                )
+            } else {
+                (0, 0, width, height)
+            }
+        };
+        let beside = |at: i32, low: i32, high: i32| {
+            if at + 30 + MAGNIFIER_SIZE > high {
+                (at - MAGNIFIER_SIZE - 30).max(low)
+            } else {
+                at + 30
+            }
+        };
+
+        OverlayView {
+            lit: lit.map(|r| RECT {
+                left: r.left - virt_x,
+                top: r.top - virt_y,
+                right: r.right - virt_x,
+                bottom: r.bottom - virt_y,
+            }),
+            labelled,
+            cursor: ((0..width).contains(&x) && (0..height).contains(&y)).then_some((x, y)),
+            loupe: (
+                beside(x, mon_left, mon_right),
+                beside(y, mon_top, mon_bottom),
+            ),
+            zoom: MAGNIFIER_ZOOM.load(Ordering::Relaxed).max(1),
+        }
+    }
+
+    fn hovered_window_rect() -> Option<RECT> {
+        let hovered = HOVERED_WINDOW.load(Ordering::SeqCst);
+        if hovered == 0 {
+            return None;
+        }
+        let hwnd = HWND(hovered as usize as *mut _);
+        let mut rect = RECT::default();
+        unsafe {
+            let dwm_ok = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            (dwm_ok || GetWindowRect(hwnd, &mut rect).is_ok()).then_some(rect)
+        }
+    }
+
+    fn label_origin(lit: &RECT) -> (i32, i32) {
+        let y = if lit.top > 20 {
+            lit.top - 18
+        } else {
+            lit.bottom + 5
+        };
+        (lit.left + 5, y)
+    }
+
+    // areas that cover every pixel where the two views differ
+    fn changed_areas(
+        old: &OverlayView,
+        new: &OverlayView,
+        (width, height): (i32, i32),
+    ) -> Vec<RECT> {
+        let mut areas = Vec::new();
+        let mut add = |left, top, right, bottom| {
+            areas.push(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        };
+        if (old.lit, old.labelled) != (new.lit, new.labelled) {
+            match (old.lit, new.lit) {
+                (Some(a), Some(b)) => {
+                    // a pixel on the same side of all four edges in both views
+                    // looks the same, so only the strips the edges crossed change
+                    let (left, right) = (a.left.min(b.left) - 1, a.right.max(b.right) + 1);
+                    let (top, bottom) = (a.top.min(b.top) - 1, a.bottom.max(b.bottom) + 1);
+                    for (from, to) in [(a.left, b.left), (a.right, b.right)] {
+                        add(from.min(to) - 1, top, from.max(to) + 1, bottom);
+                    }
+                    for (from, to) in [(a.top, b.top), (a.bottom, b.bottom)] {
+                        add(left, from.min(to) - 1, right, from.max(to) + 1);
+                    }
+                }
+                (Some(r), None) | (None, Some(r)) => {
+                    add(r.left - 1, r.top - 1, r.right + 1, r.bottom + 1)
+                }
+                (None, None) => {}
+            }
+            for lit in [old, new]
+                .iter()
+                .filter(|v| v.labelled)
+                .filter_map(|v| v.lit)
+            {
+                let (x, y) = label_origin(&lit);
+                add(x, y, x + LABEL_BOUNDS.0, y + LABEL_BOUNDS.1);
+            }
+        }
+        if (old.cursor, old.loupe, old.zoom) != (new.cursor, new.loupe, new.zoom) {
+            for view in [old, new] {
+                if let Some((x, y)) = view.cursor {
+                    add(0, y, width, y + 1);
+                    add(x, 0, x + 1, height);
+                    let (x, y) = view.loupe;
+                    add(x, y, x + MAGNIFIER_SIZE, y + MAGNIFIER_SIZE);
+                }
+            }
+        }
+        areas
+    }
+
+    // a full repaint copies the whole desktop twice, too slow for every mouse
+    // move on a large one, so only what the new view changes is invalidated
+    unsafe fn refresh_overlay(hwnd: HWND) {
+        let view = current_view();
+        let old = recover_lock(&VIEW).replace(view);
+        let size = (
+            SCREEN_WIDTH.load(Ordering::SeqCst),
+            SCREEN_HEIGHT.load(Ordering::SeqCst),
+        );
+        match old {
+            Some(old) => {
+                for area in changed_areas(&old, &view, size) {
+                    let _ = InvalidateRect(Some(hwnd), Some(&area), false);
+                }
+            }
+            None => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+
+    unsafe fn draw_overlay(back_dc: HDC, view: &OverlayView, width: i32, height: i32) {
+        // Paint the background using the dimmed freeze-frame snapshot (DIM_DC)
+        // so the user sees a perfectly color-accurate static desktop freeze-frame.
+        if let Some(dc) = *DIM_DC.lock().unwrap() {
+            if let Some(bmp) = *DIM_BITMAP.lock().unwrap() {
+                let dim_dc = HDC(dc as *mut _);
+                let old_bmp = SelectObject(dim_dc, HBITMAP(bmp as *mut _).into());
+                let _ = BitBlt(back_dc, 0, 0, width, height, Some(dim_dc), 0, 0, SRCCOPY);
+                SelectObject(dim_dc, old_bmp);
+            }
+        } else {
+            let black_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00000000));
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            FillRect(back_dc, &full, black_brush);
+            let _ = DeleteObject(black_brush.into());
+        }
+
+        if let Some(lit) = view.lit {
+            let RECT {
+                left,
+                top,
+                right,
+                bottom,
+            } = lit;
+            if let Some(dc) = *SCREEN_DC.lock().unwrap() {
+                if let Some(bmp) = *SCREEN_BITMAP.lock().unwrap() {
+                    let mem_dc = HDC(dc as *mut _);
+                    let old_bmp = SelectObject(mem_dc, HBITMAP(bmp as *mut _).into());
+                    let _ = BitBlt(
+                        back_dc,
+                        left,
+                        top,
+                        right - left,
+                        bottom - top,
+                        Some(mem_dc),
+                        left,
+                        top,
+                        SRCCOPY,
+                    );
+                    SelectObject(mem_dc, old_bmp);
+                }
+            } else if view.labelled {
+                let key_brush =
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(OVERLAY_COLORKEY));
+                FillRect(back_dc, &lit, key_brush);
+                let _ = DeleteObject(key_brush.into());
+            }
+
+            // 1px white outline only, no fill and no chroma. a 12%-alpha
+            // white wash inside the hovered window made bright UI look
+            // hazy and made the cursor target less obvious.
+            let border_pen = CreatePen(
+                PS_SOLID,
+                1,
+                windows::Win32::Foundation::COLORREF(0x00FFFFFF),
+            );
+
+            let old_pen = SelectObject(back_dc, border_pen.into());
+            let hollow = GetStockObject(HOLLOW_BRUSH);
+            let old_brush = SelectObject(back_dc, hollow);
+            SetBkMode(back_dc, TRANSPARENT);
+
+            let _ = GdiRectangle(back_dc, left, top, right, bottom);
+
+            SelectObject(back_dc, old_pen);
+            SelectObject(back_dc, old_brush);
+            let _ = DeleteObject(border_pen.into());
+
+            if view.labelled {
+                let size_text = format!("{}x{}", right - left, bottom - top);
+                let (text_x, text_y) = label_origin(&lit);
+
+                SetTextColor(back_dc, windows::Win32::Foundation::COLORREF(0x00FFFFFF));
+                SetBkColor(back_dc, windows::Win32::Foundation::COLORREF(0x00000000));
+                SetBkMode(back_dc, OPAQUE);
+
+                let text_wide: Vec<u16> = size_text.encode_utf16().collect();
+                let _ = TextOutW(back_dc, text_x, text_y, &text_wide);
+            }
+        }
+
+        if let Some((cursor_x, cursor_y)) = view.cursor {
+            let crosshair_pen = CreatePen(
+                PS_SOLID,
+                1,
+                windows::Win32::Foundation::COLORREF(0x00808080),
+            );
+            let old_pen = SelectObject(back_dc, crosshair_pen.into());
+            SetBkMode(back_dc, TRANSPARENT);
+
+            let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, 0, cursor_y, None);
+            let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cursor_x - 20, cursor_y);
+            let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cursor_x + 20, cursor_y, None);
+            let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, width, cursor_y);
+
+            let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cursor_x, 0, None);
+            let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cursor_x, cursor_y - 20);
+            let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cursor_x, cursor_y + 20, None);
+            let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cursor_x, height);
+
+            SelectObject(back_dc, old_pen);
+            let _ = DeleteObject(crosshair_pen.into());
+
+            if let Some(dc) = *SCREEN_DC.lock().unwrap() {
+                if let Some(bmp) = *SCREEN_BITMAP.lock().unwrap() {
+                    let mem_dc = HDC(dc as *mut _);
+                    let old_bmp = SelectObject(mem_dc, HBITMAP(bmp as *mut _).into());
+
+                    let (mag_x, mag_y) = view.loupe;
+                    let src_size = MAGNIFIER_SIZE / view.zoom;
+                    let src_x = (cursor_x - src_size / 2).max(0).min(width - src_size);
+                    let src_y = (cursor_y - src_size / 2).max(0).min(height - src_size);
+
+                    let _ = StretchBlt(
+                        back_dc,
+                        mag_x,
+                        mag_y,
+                        MAGNIFIER_SIZE,
+                        MAGNIFIER_SIZE,
+                        Some(mem_dc),
+                        src_x,
+                        src_y,
+                        src_size,
+                        src_size,
+                        SRCCOPY,
+                    );
+
+                    SelectObject(mem_dc, old_bmp);
+
+                    let border_pen = CreatePen(
+                        PS_SOLID,
+                        1,
+                        windows::Win32::Foundation::COLORREF(0x00FFFFFF),
+                    );
+                    let old_pen = SelectObject(back_dc, border_pen.into());
+                    let hollow = GetStockObject(HOLLOW_BRUSH);
+                    let old_brush = SelectObject(back_dc, hollow);
+                    let _ = GdiRectangle(
+                        back_dc,
+                        mag_x,
+                        mag_y,
+                        mag_x + MAGNIFIER_SIZE,
+                        mag_y + MAGNIFIER_SIZE,
+                    );
+
+                    let center_pen = CreatePen(
+                        PS_SOLID,
+                        1,
+                        windows::Win32::Foundation::COLORREF(0x00808080),
+                    );
+                    SelectObject(back_dc, center_pen.into());
+                    let cx = mag_x + MAGNIFIER_SIZE / 2;
+                    let cy = mag_y + MAGNIFIER_SIZE / 2;
+                    let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cx - 10, cy, None);
+                    let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cx + 10, cy);
+                    let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cx, cy - 10, None);
+                    let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cx, cy + 10);
+
+                    SelectObject(back_dc, old_pen);
+                    SelectObject(back_dc, old_brush);
+                    let _ = DeleteObject(border_pen.into());
+                    let _ = DeleteObject(center_pen.into());
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn unified_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -852,11 +1231,13 @@ mod windows_impl {
     ) -> LRESULT {
         match msg {
             WM_PAINT => {
+                // BeginPaint clears the update region, so read it first
+                let damage = CreateRectRgn(0, 0, 0, 0);
+                let damaged = GetUpdateRgn(hwnd, damage, false) != RGN_ERROR;
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
 
-                let virt_x = VIRTUAL_X.load(Ordering::SeqCst);
-                let virt_y = VIRTUAL_Y.load(Ordering::SeqCst);
+                let view = *recover_lock(&VIEW).get_or_insert_with(current_view);
                 let width = SCREEN_WIDTH.load(Ordering::SeqCst);
                 let height = SCREEN_HEIGHT.load(Ordering::SeqCst);
 
@@ -881,313 +1262,9 @@ mod windows_impl {
                     )
                 };
 
-                // Paint the background using the dimmed freeze-frame snapshot (DIM_DC)
-                // so the user sees a perfectly color-accurate static desktop freeze-frame.
-                if let Some(dc) = *DIM_DC.lock().unwrap() {
-                    if let Some(bmp) = *DIM_BITMAP.lock().unwrap() {
-                        let dim_dc = HDC(dc as *mut _);
-                        let old_bmp = SelectObject(dim_dc, HBITMAP(bmp as *mut _).into());
-                        let _ = BitBlt(back_dc, 0, 0, width, height, Some(dim_dc), 0, 0, SRCCOPY);
-                        SelectObject(dim_dc, old_bmp);
-                    }
-                } else {
-                    let black_brush =
-                        CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00000000));
-                    let full = RECT {
-                        left: 0,
-                        top: 0,
-                        right: width,
-                        bottom: height,
-                    };
-                    FillRect(back_dc, &full, black_brush);
-                    let _ = DeleteObject(black_brush.into());
-                }
-
-                let mouse_down = MOUSE_DOWN.load(Ordering::SeqCst);
-                let sx = START_X.load(Ordering::SeqCst);
-                let sy = START_Y.load(Ordering::SeqCst);
-                let ex = END_X.load(Ordering::SeqCst);
-                let mut ey = END_Y.load(Ordering::SeqCst);
-
-                if shift_held() {
-                    let dy = ey - sy;
-                    let w = (ex - sx).abs() as f64;
-                    if let Some(target) = aspect_target(w, dy.abs() as f64) {
-                        let sign_y = if dy >= 0 { 1 } else { -1 };
-                        ey = sy + sign_y * (w / target).round() as i32;
-                    }
-                }
-
-                let has_selection = DRAG_STARTED.load(Ordering::SeqCst)
-                    && ((ex - sx).abs() > CLICK_THRESHOLD || (ey - sy).abs() > CLICK_THRESHOLD);
-                let show_selection = mouse_down || has_selection;
-
-                if show_selection {
-                    let left = (sx.min(ex)) - virt_x;
-                    let top = (sy.min(ey)) - virt_y;
-                    let right = (sx.max(ex)) - virt_x;
-                    let bottom = (sy.max(ey)) - virt_y;
-
-                    if let Some(dc) = *SCREEN_DC.lock().unwrap() {
-                        if let Some(bmp) = *SCREEN_BITMAP.lock().unwrap() {
-                            let mem_dc = HDC(dc as *mut _);
-                            let old_bmp = SelectObject(mem_dc, HBITMAP(bmp as *mut _).into());
-                            let _ = BitBlt(
-                                back_dc,
-                                left,
-                                top,
-                                right - left,
-                                bottom - top,
-                                Some(mem_dc),
-                                left,
-                                top,
-                                SRCCOPY,
-                            );
-                            SelectObject(mem_dc, old_bmp);
-                        }
-                    } else {
-                        let key_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(
-                            OVERLAY_COLORKEY,
-                        ));
-                        let sel_rect = RECT {
-                            left,
-                            top,
-                            right,
-                            bottom,
-                        };
-                        FillRect(back_dc, &sel_rect, key_brush);
-                        let _ = DeleteObject(key_brush.into());
-                    }
-
-                    // 1px solid white selection border — greyscale, no chroma.
-                    let border_pen = CreatePen(
-                        PS_SOLID,
-                        1,
-                        windows::Win32::Foundation::COLORREF(0x00FFFFFF),
-                    );
-
-                    let old_pen = SelectObject(back_dc, border_pen.into());
-                    let hollow = GetStockObject(HOLLOW_BRUSH);
-                    let old_brush = SelectObject(back_dc, hollow);
-                    SetBkMode(back_dc, TRANSPARENT);
-
-                    let _ = GdiRectangle(back_dc, left, top, right, bottom);
-
-                    SelectObject(back_dc, old_pen);
-                    SelectObject(back_dc, old_brush);
-                    let _ = DeleteObject(border_pen.into());
-
-                    let sel_width = (right - left).abs();
-                    let sel_height = (bottom - top).abs();
-                    let size_text = format!("{}x{}", sel_width, sel_height);
-
-                    let text_x = left + 5;
-                    let text_y = if top > 20 { top - 18 } else { bottom + 5 };
-
-                    SetTextColor(back_dc, windows::Win32::Foundation::COLORREF(0x00FFFFFF));
-                    SetBkColor(back_dc, windows::Win32::Foundation::COLORREF(0x00000000));
-                    SetBkMode(back_dc, OPAQUE);
-
-                    let text_wide: Vec<u16> = size_text.encode_utf16().collect();
-                    let _ = TextOutW(back_dc, text_x, text_y, &text_wide);
-                } else if !mouse_down && !has_selection {
-                    let hovered = HOVERED_WINDOW.load(Ordering::SeqCst);
-                    if hovered != 0 {
-                        let hwnd = HWND(hovered as usize as *mut _);
-                        let mut rect = RECT::default();
-                        let dwm_ok = DwmGetWindowAttribute(
-                            hwnd,
-                            DWMWA_EXTENDED_FRAME_BOUNDS,
-                            &mut rect as *mut RECT as *mut _,
-                            std::mem::size_of::<RECT>() as u32,
-                        )
-                        .is_ok();
-                        let rect_ok = dwm_ok || GetWindowRect(hwnd, &mut rect).is_ok();
-                        if rect_ok {
-                            let left = rect.left - virt_x;
-                            let top = rect.top - virt_y;
-                            let right = rect.right - virt_x;
-                            let bottom = rect.bottom - virt_y;
-
-                            if let Some(dc) = *SCREEN_DC.lock().unwrap() {
-                                if let Some(bmp) = *SCREEN_BITMAP.lock().unwrap() {
-                                    let mem_dc = HDC(dc as *mut _);
-                                    let old_bmp =
-                                        SelectObject(mem_dc, HBITMAP(bmp as *mut _).into());
-                                    let _ = BitBlt(
-                                        back_dc,
-                                        left,
-                                        top,
-                                        right - left,
-                                        bottom - top,
-                                        Some(mem_dc),
-                                        left,
-                                        top,
-                                        SRCCOPY,
-                                    );
-                                    SelectObject(mem_dc, old_bmp);
-                                }
-                            }
-
-                            // 1px white outline only — no fill. the previous 12%-alpha
-                            // white wash inside the hovered window made bright UI look
-                            // hazy and made the cursor target less obvious.
-                            let pen = CreatePen(
-                                PS_SOLID,
-                                1,
-                                windows::Win32::Foundation::COLORREF(0x00FFFFFF),
-                            );
-                            let old_pen = SelectObject(back_dc, pen.into());
-                            let hollow = GetStockObject(HOLLOW_BRUSH);
-                            let old_brush = SelectObject(back_dc, hollow);
-                            SetBkMode(back_dc, TRANSPARENT);
-
-                            let _ = GdiRectangle(back_dc, left, top, right, bottom);
-
-                            SelectObject(back_dc, old_pen);
-                            SelectObject(back_dc, old_brush);
-                            let _ = DeleteObject(pen.into());
-                        }
-                    }
-                }
-
-                let cursor_x = CURSOR_X.load(Ordering::SeqCst) - virt_x;
-                let cursor_y = CURSOR_Y.load(Ordering::SeqCst) - virt_y;
-
-                if cursor_x >= 0 && cursor_x < width && cursor_y >= 0 && cursor_y < height {
-                    let crosshair_pen = CreatePen(
-                        PS_SOLID,
-                        1,
-                        windows::Win32::Foundation::COLORREF(0x00808080),
-                    );
-                    let old_pen = SelectObject(back_dc, crosshair_pen.into());
-                    SetBkMode(back_dc, TRANSPARENT);
-
-                    let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, 0, cursor_y, None);
-                    let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cursor_x - 20, cursor_y);
-                    let _ = windows::Win32::Graphics::Gdi::MoveToEx(
-                        back_dc,
-                        cursor_x + 20,
-                        cursor_y,
-                        None,
-                    );
-                    let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, width, cursor_y);
-
-                    let _ = windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cursor_x, 0, None);
-                    let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cursor_x, cursor_y - 20);
-                    let _ = windows::Win32::Graphics::Gdi::MoveToEx(
-                        back_dc,
-                        cursor_x,
-                        cursor_y + 20,
-                        None,
-                    );
-                    let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cursor_x, height);
-
-                    SelectObject(back_dc, old_pen);
-                    let _ = DeleteObject(crosshair_pen.into());
-
-                    if let Some(dc) = *SCREEN_DC.lock().unwrap() {
-                        if let Some(bmp) = *SCREEN_BITMAP.lock().unwrap() {
-                            let mem_dc = HDC(dc as *mut _);
-                            let old_bmp = SelectObject(mem_dc, HBITMAP(bmp as *mut _).into());
-
-                            let mag_x = cursor_x + 30;
-                            let mag_y = cursor_y + 30;
-                            // flip against the bounds of the monitor the cursor is
-                            // on, not the whole virtual desktop, so the loupe never
-                            // straddles a bezel onto a neighbouring monitor when
-                            // the cursor nears a non-outermost monitor edge
-                            let (mon_right, mon_bottom, mon_left, mon_top) = {
-                                let cursor_pt = POINT {
-                                    x: CURSOR_X.load(Ordering::SeqCst),
-                                    y: CURSOR_Y.load(Ordering::SeqCst),
-                                };
-                                let hmon = MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST);
-                                let mut mi = MONITORINFO {
-                                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                                    ..Default::default()
-                                };
-                                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                                    (
-                                        mi.rcMonitor.right - virt_x,
-                                        mi.rcMonitor.bottom - virt_y,
-                                        mi.rcMonitor.left - virt_x,
-                                        mi.rcMonitor.top - virt_y,
-                                    )
-                                } else {
-                                    (width, height, 0, 0)
-                                }
-                            };
-                            let mag_x = if mag_x + MAGNIFIER_SIZE > mon_right {
-                                (cursor_x - MAGNIFIER_SIZE - 30).max(mon_left)
-                            } else {
-                                mag_x
-                            };
-                            let mag_y = if mag_y + MAGNIFIER_SIZE > mon_bottom {
-                                (cursor_y - MAGNIFIER_SIZE - 30).max(mon_top)
-                            } else {
-                                mag_y
-                            };
-
-                            let zoom = MAGNIFIER_ZOOM.load(Ordering::Relaxed).max(1);
-                            let src_size = MAGNIFIER_SIZE / zoom;
-                            let src_x = (cursor_x - src_size / 2).max(0).min(width - src_size);
-                            let src_y = (cursor_y - src_size / 2).max(0).min(height - src_size);
-
-                            let _ = StretchBlt(
-                                back_dc,
-                                mag_x,
-                                mag_y,
-                                MAGNIFIER_SIZE,
-                                MAGNIFIER_SIZE,
-                                Some(mem_dc),
-                                src_x,
-                                src_y,
-                                src_size,
-                                src_size,
-                                SRCCOPY,
-                            );
-
-                            SelectObject(mem_dc, old_bmp);
-
-                            let border_pen = CreatePen(
-                                PS_SOLID,
-                                1,
-                                windows::Win32::Foundation::COLORREF(0x00FFFFFF),
-                            );
-                            let old_pen = SelectObject(back_dc, border_pen.into());
-                            let hollow = GetStockObject(HOLLOW_BRUSH);
-                            let old_brush = SelectObject(back_dc, hollow);
-                            let _ = GdiRectangle(
-                                back_dc,
-                                mag_x,
-                                mag_y,
-                                mag_x + MAGNIFIER_SIZE,
-                                mag_y + MAGNIFIER_SIZE,
-                            );
-
-                            let center_pen = CreatePen(
-                                PS_SOLID,
-                                1,
-                                windows::Win32::Foundation::COLORREF(0x00808080),
-                            );
-                            SelectObject(back_dc, center_pen.into());
-                            let cx = mag_x + MAGNIFIER_SIZE / 2;
-                            let cy = mag_y + MAGNIFIER_SIZE / 2;
-                            let _ =
-                                windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cx - 10, cy, None);
-                            let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cx + 10, cy);
-                            let _ =
-                                windows::Win32::Graphics::Gdi::MoveToEx(back_dc, cx, cy - 10, None);
-                            let _ = windows::Win32::Graphics::Gdi::LineTo(back_dc, cx, cy + 10);
-
-                            SelectObject(back_dc, old_pen);
-                            SelectObject(back_dc, old_brush);
-                            let _ = DeleteObject(border_pen.into());
-                            let _ = DeleteObject(center_pen.into());
-                        }
-                    }
-                }
+                SelectClipRgn(back_dc, damaged.then_some(damage));
+                let _ = DeleteObject(damage.into());
+                draw_overlay(back_dc, &view, width, height);
 
                 // single blit of the composited frame.
                 let _ = BitBlt(hdc, 0, 0, width, height, Some(back_dc), 0, 0, SRCCOPY);
@@ -1221,7 +1298,7 @@ mod windows_impl {
                         HOVERED_WINDOW.store(0, Ordering::SeqCst);
                     }
                 }
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                refresh_overlay(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
@@ -1433,7 +1510,7 @@ mod windows_impl {
                         CURSOR_X.store(new_x, Ordering::SeqCst);
                         CURSOR_Y.store(new_y, Ordering::SeqCst);
                     }
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    refresh_overlay(hwnd);
                 }
                 LRESULT(0)
             }
@@ -1446,7 +1523,7 @@ mod windows_impl {
                     (current - 1).max(2)
                 };
                 MAGNIFIER_ZOOM.store(new_zoom, Ordering::Relaxed);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                refresh_overlay(hwnd);
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
@@ -1577,13 +1654,113 @@ mod windows_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use windows::Win32::Graphics::Gdi::{
+            CombineRgn, CreateRectRgnIndirect, GdiFlush, GetObjectW, DIBSECTION, RGN_OR,
+        };
+
+        // tests that touch the selector's statics take turns
+        static STATICS: Mutex<()> = Mutex::new(());
 
         #[test]
         fn cleanup_guard_resets_selector_state_without_a_window() {
+            let _turn = recover_lock(&STATICS);
             SELECTING.store(true, Ordering::SeqCst);
             let cleanup = SelectorCleanup::new();
             drop(cleanup);
             assert!(!SELECTING.load(Ordering::SeqCst));
+        }
+
+        unsafe fn canvas(width: i32, height: i32) -> (HDC, HBITMAP, *const u32) {
+            let dc = CreateCompatibleDC(None);
+            let bitmap = create_32bpp_dib(width, height).unwrap();
+            SelectObject(dc, bitmap.into());
+            let mut info = DIBSECTION::default();
+            GetObjectW(
+                bitmap.into(),
+                std::mem::size_of::<DIBSECTION>() as i32,
+                Some(&mut info as *mut DIBSECTION as *mut _),
+            );
+            (dc, bitmap, info.dsBm.bmBits as *const u32)
+        }
+
+        #[test]
+        fn repainting_changed_areas_matches_a_full_repaint() {
+            const SIZE: (i32, i32) = (900, 600);
+            let _turn = recover_lock(&STATICS);
+            let _cleanup = SelectorCleanup::new();
+            let frame = image::RgbaImage::from_fn(SIZE.0 as u32, SIZE.1 as u32, |x, y| {
+                image::Rgba([(x * 7 + y) as u8, (y * 3) as u8, (x ^ y) as u8, 255])
+            });
+            let rect = |left, top, right, bottom| {
+                Some(RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                })
+            };
+            let lit = [
+                None,
+                rect(100, 100, 100, 100),
+                rect(100, 100, 101, 180),
+                rect(100, 100, 420, 330),
+                rect(100, 100, 421, 329),
+                rect(60, 12, 100, 100),
+                rect(-8, -8, 908, 608),
+                rect(600, 400, 899, 599),
+            ];
+            let cursors = [None, Some((0, 0)), Some((420, 330)), Some((899, 599))];
+            let mut views = Vec::new();
+            for (i, lit) in lit.into_iter().enumerate() {
+                for labelled in [false, true] {
+                    let cursor = cursors[(i + labelled as usize) % cursors.len()];
+                    views.push(OverlayView {
+                        lit,
+                        labelled: labelled && lit.is_some(),
+                        cursor,
+                        loupe: cursor.map_or((0, 0), |(x, y)| (x - 150, y + 30)),
+                        zoom: 2 + i as i32,
+                    });
+                }
+            }
+
+            unsafe {
+                *recover_lock(&SCREEN_BITMAP) =
+                    create_gdi_bitmap_from_image(&frame).map(|bitmap| bitmap.0 as isize);
+                *recover_lock(&DIM_BITMAP) =
+                    create_dim_gdi_bitmap_from_image(&frame, 95).map(|bitmap| bitmap.0 as isize);
+                *recover_lock(&SCREEN_DC) = Some(CreateCompatibleDC(None).0 as isize);
+                *recover_lock(&DIM_DC) = Some(CreateCompatibleDC(None).0 as isize);
+
+                let (partial, partial_bitmap, partial_bits) = canvas(SIZE.0, SIZE.1);
+                let (full, full_bitmap, full_bits) = canvas(SIZE.0, SIZE.1);
+                let pixels = |bits| std::slice::from_raw_parts(bits, (SIZE.0 * SIZE.1) as usize);
+                for old in &views {
+                    for new in &views {
+                        SelectClipRgn(partial, None);
+                        draw_overlay(partial, old, SIZE.0, SIZE.1);
+                        let damage = CreateRectRgn(0, 0, 0, 0);
+                        for area in changed_areas(old, new, SIZE) {
+                            let part = CreateRectRgnIndirect(&area);
+                            CombineRgn(Some(damage), Some(damage), Some(part), RGN_OR);
+                            let _ = DeleteObject(part.into());
+                        }
+                        SelectClipRgn(partial, Some(damage));
+                        let _ = DeleteObject(damage.into());
+                        draw_overlay(partial, new, SIZE.0, SIZE.1);
+                        draw_overlay(full, new, SIZE.0, SIZE.1);
+                        let _ = GdiFlush();
+                        assert!(
+                            pixels(partial_bits) == pixels(full_bits),
+                            "stale pixels going from {old:?} to {new:?}"
+                        );
+                    }
+                }
+                for (dc, bitmap) in [(partial, partial_bitmap), (full, full_bitmap)] {
+                    let _ = DeleteDC(dc);
+                    let _ = DeleteObject(bitmap.into());
+                }
+            }
         }
     }
 }
