@@ -113,7 +113,7 @@ png = "0.18"
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 cursor snapshot (XFixes) + pointer position. already a transitive dep
 # of arboard, so this adds no new code to the build
-x11rb = { version = "0.13", features = ["xfixes", "xkb"] }
+x11rb = { version = "0.13", features = ["shm", "xfixes", "xkb"] }
 # keysym names for the x11 hotkey grabs; already a transitive dep of
 # global-hotkey and the x11 stack, so no new compiled code
 xkeysym = "0.2"

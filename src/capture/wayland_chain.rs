@@ -230,7 +230,7 @@ impl RecordingSource {
         if !super::is_wayland_session() {
             // the XWayland root only contains X clients, so this arm must
             // never run under wayland
-            let grabber = super::X11RegionGrabber::new()?;
+            let mut grabber = super::X11RegionGrabber::new()?;
             let probe = grabber.grab(region.x, region.y, region.width, region.height)?;
             if is_black_frame(&probe) {
                 return Err(anyhow!("x11 region grab is all-black"));
