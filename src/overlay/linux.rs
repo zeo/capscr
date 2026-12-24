@@ -488,8 +488,8 @@ pub fn select(frozen_frame: Option<Arc<RgbaImage>>) -> SelectionResult {
                         )
                     }
                     Ok(super::wayland_native_selector::NativeOutcome::Window(window)) => {
-                        compose_frozen_region(window.rect, &surfaces).map_or_else(
-                            || match window.handle {
+                        compose_frozen_region(window.rect, &surfaces).map_or(
+                            match window.handle {
                                 Some(handle) => SelectionResult::WaylandWindow {
                                     handle,
                                     x: window.rect.x,

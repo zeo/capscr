@@ -101,43 +101,6 @@ fn is_path_within(canonical: &std::path::Path, roots: &[PathBuf]) -> bool {
     })
 }
 
-#[cfg(test)]
-mod path_guard_tests {
-    use super::*;
-
-    #[test]
-    fn is_path_within_only_accepts_existing_roots() {
-        let base = tempfile::tempdir().unwrap();
-        let out = base.path().join("out");
-        let sibling = base.path().join("out2");
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        let inside = std::fs::canonicalize(&out).unwrap().join("shot.png");
-        let beside = std::fs::canonicalize(&sibling).unwrap().join("shot.png");
-
-        assert!(is_path_within(&inside, std::slice::from_ref(&out)));
-        assert!(!is_path_within(&beside, std::slice::from_ref(&out)));
-        assert!(!is_path_within(&inside, &[base.path().join("missing")]));
-        assert!(!is_path_within(&inside, &[]));
-    }
-
-    #[test]
-    fn set_config_keeps_backend_owned_fields() {
-        let mut stored = Config::default();
-        stored.output.directory = PathBuf::from("/stored/captures");
-        stored.ui.grown_windows = vec!["hub".into()];
-        let mut draft = Config::default();
-        draft.output.directory = PathBuf::from("/somewhere/else");
-        draft.output.quality = 42;
-
-        pin_backend_owned(&mut draft, &stored);
-
-        assert_eq!(draft.output.directory, stored.output.directory);
-        assert_eq!(draft.ui.grown_windows, stored.ui.grown_windows);
-        assert_eq!(draft.output.quality, 42);
-    }
-}
-
 impl CaptureModeArg {
     pub fn from_task_mode(mode: TaskCaptureMode) -> Self {
         match mode {
@@ -223,4 +186,41 @@ pub fn emit_upload_success(app: &AppHandle, upload: crate::plugin::UploadInfo) {
     let state = app_state();
     let pm = state.plugin_manager.read().unwrap();
     let _ = pm.dispatch(&PluginEvent::PostUpload(upload));
+}
+
+#[cfg(test)]
+mod path_guard_tests {
+    use super::*;
+
+    #[test]
+    fn is_path_within_only_accepts_existing_roots() {
+        let base = tempfile::tempdir().unwrap();
+        let out = base.path().join("out");
+        let sibling = base.path().join("out2");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let inside = std::fs::canonicalize(&out).unwrap().join("shot.png");
+        let beside = std::fs::canonicalize(&sibling).unwrap().join("shot.png");
+
+        assert!(is_path_within(&inside, std::slice::from_ref(&out)));
+        assert!(!is_path_within(&beside, std::slice::from_ref(&out)));
+        assert!(!is_path_within(&inside, &[base.path().join("missing")]));
+        assert!(!is_path_within(&inside, &[]));
+    }
+
+    #[test]
+    fn set_config_keeps_backend_owned_fields() {
+        let mut stored = Config::default();
+        stored.output.directory = PathBuf::from("/stored/captures");
+        stored.ui.grown_windows = vec!["hub".into()];
+        let mut draft = Config::default();
+        draft.output.directory = PathBuf::from("/somewhere/else");
+        draft.output.quality = 42;
+
+        pin_backend_owned(&mut draft, &stored);
+
+        assert_eq!(draft.output.directory, stored.output.directory);
+        assert_eq!(draft.ui.grown_windows, stored.ui.grown_windows);
+        assert_eq!(draft.output.quality, 42);
+    }
 }
