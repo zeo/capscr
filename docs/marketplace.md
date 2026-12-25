@@ -1,6 +1,6 @@
-# marketplace registry — server-side spec
+# marketplace registry: server-side spec
 
-this is what `rot.lt` (or any mirror) MUST serve at the registry URL configured in capscr.
+what `rot.lt`, or any mirror, has to serve at the registry URL configured in capscr.
 
 default URL: `https://rot.lt/capscr/registry.json` (overridable via `config.marketplace.registry_url`).
 
@@ -8,12 +8,12 @@ default URL: `https://rot.lt/capscr/registry.json` (overridable via `config.mark
 
 ## 1. transport
 
-- **HTTPS only.** the client refuses to talk to plain HTTP.
-- **content-type**: `application/json` (the client parses by extension/content, but set it for sanity).
-- **cache-control**: anything you like. capscr fetches on demand from the Marketplace tab, no aggressive polling. `max-age=300` is reasonable for a curated list.
-- **CORS**: not required — capscr fetches from the Rust process, not the browser.
-- **size cap (client-side)**: 2 MB. budget your registry accordingly.
-- **signature**: `<registry URL>.minisig` must hold a minisign signature over the exact bytes served at the registry URL. see section 7.
+- HTTPS only. the client refuses plain HTTP.
+- content-type: `application/json`. the client doesn't check it.
+- cache-control: anything you like. capscr fetches only when the Marketplace tab asks for the list, so `max-age=300` is reasonable.
+- CORS: not needed, since the request comes from the Rust process.
+- size cap (client-side): 2 MB.
+- signature: `<registry URL>.minisig` must hold a minisign signature over the exact bytes served at the registry URL. see section 7.
 
 ## 2. shape
 
@@ -44,22 +44,22 @@ default URL: `https://rot.lt/capscr/registry.json` (overridable via `config.mark
 
 | field | type | required | meaning |
 |---|---|---|---|
-| `version` | u32 | yes | schema version. **must equal 1** for the current client. bump if you break the shape. |
-| `updated_unix` | u64 | yes | unix seconds; informational, displayed nowhere yet but reserved. |
+| `version` | u32 | yes | schema version. must be 1 for the current client. bump it if you break the shape. |
+| `updated_unix` | u64 | yes | unix seconds. not shown anywhere yet. |
 | `plugins` | array | yes | the listing. empty array is fine. |
 
 ### per-entry
 
 | field | type | required | constraint |
 |---|---|---|---|
-| `id` | string | yes | matches `^[a-z0-9][a-z0-9_-]{0,63}$`. used as the on-disk folder name and as the registry key — **cannot change** after first publish without breaking installs. |
+| `id` | string | yes | matches `^[a-z0-9][a-z0-9_-]{0,63}$`. used as the on-disk folder name and as the registry key, so changing it after the first publish breaks installs. |
 | `name` | string | yes | display name. free-form. |
-| `version` | string | yes | semver-ish display string. capscr doesn't parse it (yet), but `min_capscr_version` is parsed. |
+| `version` | string | yes | display string. capscr doesn't parse it. |
 | `description` | string | no | one-line blurb shown under the title in the Marketplace tab. |
 | `author` | string | no | "by …" in the meta row. |
-| `homepage` | string | no | URL opened by the `site` button. HTTP/HTTPS scheme; otherwise the button does nothing useful. |
-| `download_url` | string | yes | **HTTPS** zip URL the client GETs on install. |
-| `sha256` | string | yes | lowercase hex sha256 of the zip body. **verified before extraction** — mismatch aborts the install. |
+| `homepage` | string | no | URL opened by the `site` button. must be HTTP or HTTPS. |
+| `download_url` | string | yes | HTTPS zip URL the client GETs on install. |
+| `sha256` | string | yes | lowercase hex sha256 of the zip body. checked before extraction. a mismatch aborts the install. |
 | `size_bytes` | u64 | yes | exact zip size. capscr aborts if the download exceeds 50 MB regardless. |
 | `tags` | string[] | no | shown as chips. |
 | `min_capscr_version` | string | no | dotted numbers such as `0.6.0`. an older capscr greys out the install button and refuses the install. any non-numeric part (`0.6.0-beta`, `v0.6`) marks the plugin incompatible everywhere. |
@@ -67,11 +67,11 @@ default URL: `https://rot.lt/capscr/registry.json` (overridable via `config.mark
 
 ### unknown fields
 
-clients ignore unknown fields. you can add `download_size_compressed`, `screenshots`, `repo`, whatever you want — capscr's 0.3.28 client just won't render them. when capscr starts to consume new fields it'll bump `version`.
+clients ignore unknown fields, so extra ones such as `screenshots` or `repo` are safe to add but aren't shown.
 
 ## 3. plugin zip layout
 
-the zip body MUST contain a `plugin.toml` at the root. anything else is up to you.
+the zip must contain a `plugin.toml` at the root. everything else is optional, though a plugin that runs code also needs its `.wasm` file.
 
 ```
 ocr-tesseract-1.0.0.zip
@@ -91,26 +91,25 @@ enabled = true
 
 | field | type | required | default |
 |---|---|---|---|
-| `name` | string | yes | — |
+| `name` | string | yes | none |
 | `version` | string | no | `""` |
 | `description` | string | no | `""` |
 | `enabled` | bool | no | `true` |
 
-future versions will add a runtime hook table (WASM entry, hotkey hooks, etc.) — for now this is metadata.
+this flat form only lists the plugin. a plugin that runs code uses the sectioned manifest (`[plugin]`, `[runtime]`, `[hooks]`, `[capabilities]`) described in [plugin-runtime.md](plugin-runtime.md).
 
 ### zip integrity rules (enforced client-side)
 
-- **max files**: 256. zips with more entries are rejected.
-- **max per-file size**: 16 MB.
-- **no `..` traversal**. enforced via `enclosed_name` plus a defence-in-depth pass.
-- **no absolute paths.**
-- **no symlinks** (the zip crate refuses them by default).
-- **must contain `plugin.toml`** at the root — otherwise the install is rolled back.
+- at most 256 entries.
+- at most 16 MB per file.
+- no `..` in paths and no absolute paths.
+- no symlinks (the zip crate refuses them by default).
+- `plugin.toml` at the root, or the install is rolled back.
 
 ## 4. install flow (what the client does)
 
 1. user clicks **install** in the Marketplace tab.
-2. client re-fetches and verifies the registry (defends against stale UI listing a plugin that's since been pulled), and refuses the install when `min_capscr_version` is newer than the running capscr.
+2. client re-fetches and verifies the registry (in case the plugin was pulled after the list was shown), and refuses the install when `min_capscr_version` is newer than the running capscr.
 3. client GETs `download_url` with a 120s timeout and 50 MB cap.
 4. client computes sha256 of the response body; compares to entry's `sha256` (case-insensitive). mismatch → abort.
 5. client extracts the zip into `<plugins-dir>/.staging-<id>/`. the plugins dir is `%APPDATA%\capscr\capscr\data\plugins` on Windows and `~/.local/share/capscr/plugins` on Linux.
@@ -124,9 +123,9 @@ if any step fails, the existing install (if any) is untouched.
 
 - [ ] zip the plugin folder so `plugin.toml` is at the root, not nested.
 - [ ] compute `sha256sum plugin.zip` (or `Get-FileHash plugin.zip -Algorithm SHA256` on Windows).
-- [ ] host the zip at a stable HTTPS URL — capscr stores the URL in registry, not the bytes, so cache-busting is your call.
+- [ ] host the zip at a stable HTTPS URL. the registry holds only the URL.
 - [ ] add the entry to `registry.json` and serve it.
-- [ ] sanity check from a clean capscr install: open Marketplace tab, see your plugin in browse, click install, see it appear under installed.
+- [ ] from a clean capscr install, open the Marketplace tab, install the plugin and check that it appears under installed.
 
 ## 6. mirroring
 
@@ -137,7 +136,7 @@ anyone can run a mirror: serve a byte-for-byte copy of `registry.json` next to i
 registry_url = "https://my-mirror.example/capscr/registry.json"
 ```
 
-mirror URLs are still HTTPS-validated client-side.
+mirror URLs must be HTTPS too.
 
 ## 7. signing
 

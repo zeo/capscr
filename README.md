@@ -6,7 +6,7 @@ A tray screen capture tool for Windows and Linux: screenshots, GIF and MP4 recor
 
 ![the capscr hub, tasks view](shot-tasks.png)
 
-[homepage](https://rot.lt/work/capscr) · [plugins](https://rot.lt/work/capscr/plugins) · [downloads](https://github.com/zeo/capscr/releases/latest)
+See the [homepage](https://rot.lt/work/capscr), the [plugin list](https://rot.lt/work/capscr/plugins) and the [latest release](https://github.com/zeo/capscr/releases/latest).
 
 ## features
 

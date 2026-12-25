@@ -58,8 +58,8 @@ upload         = ["delete_url"]       # adds delete_url to json upload payloads
                                       # "destination" gates the upload hook
 ```
 
-Plugins without a `[runtime]` section stay metadata-only — they appear in
-the Marketplace tab but the host doesn't instantiate them. A plugin with
+Plugins without a `[runtime]` section are metadata only: they appear in the
+Marketplace tab but the host doesn't instantiate them. A plugin with
 `enabled = false` is listed but likewise not instantiated.
 
 A marketplace entry can require a minimum capscr with `min_capscr_version`;
@@ -128,8 +128,8 @@ upload.
 ### `on_capture` (image blob)
 
 `on_capture` runs after pixels are captured but before they're saved, copied, or
-uploaded — so it can observe, **cancel**, or **replace** the capture. It requires
-the `image` capability and a richer ABI than the notify hooks.
+uploaded, so it can observe, cancel or replace the capture. It requires the
+`image` capability.
 
 The host writes a binary blob (via `capscr_alloc`) and calls the hook:
 
@@ -142,9 +142,9 @@ The hook returns an `i64`:
 
 | return            | meaning                                                        |
 |-------------------|----------------------------------------------------------------|
-| `0`               | continue — use the capture unchanged                           |
-| `< 0`             | cancel — drop the capture (no save/clipboard/upload)           |
-| `> 0`             | replace — packed `(ptr << 32) \| len` of a replacement blob    |
+| `0`               | continue: use the capture unchanged                           |
+| `< 0`             | cancel: drop the capture (no save/clipboard/upload)           |
+| `> 0`             | replace: packed `(ptr << 32) \| len` of a replacement blob    |
 
 A replacement blob the plugin allocates (via `capscr_alloc`) and fills as
 `[width: u32 LE][height: u32 LE][rgba bytes…]`; the host reads it back, validates
@@ -153,10 +153,10 @@ Anything malformed is ignored and the original capture is kept.
 
 Capability gating:
 
-- `image = ["read"]` — the hook is called with the pixels; cancel/replace
-  returns are **ignored** (read-only observer).
-- `image = ["read", "modify"]` — cancel/replace returns are honoured.
-- no `image` capability — `on_capture` is not called.
+- `image = ["read"]`: the hook gets the pixels, and cancel or replace returns are
+  ignored.
+- `image = ["read", "modify"]`: cancel and replace returns are honoured.
+- no `image` capability: `on_capture` is not called.
 
 When several plugins subscribe, a replacement from one feeds the next, so
 image filters compose in load order.
@@ -202,8 +202,8 @@ the plugin's own heap, e.g. `memory_max_bytes = 134217728` (128 MiB).
 
 All string arguments are `(ptr, len)` pairs into the plugin's linear memory,
 UTF-8. Imports that touch a resource are gated on the matching entry in the
-manifest's `[capabilities]` table — an un-granted call returns a denial code
-and logs a warning host-side instead of performing the action.
+manifest's `[capabilities]` table. A call without the grant does nothing, returns a denial
+code and logs a warning on the host.
 
 ```wat
 (import "capscr" "log"
@@ -229,8 +229,7 @@ and logs a warning host-side instead of performing the action.
 | 2     | info    |
 | 3     | debug   |
 
-Routes to capscr's `tracing` subscriber. Always available — no capability
-required.
+Routes to capscr's `tracing` subscriber. Needs no capability.
 
 ### `clipboard_write_text(ptr, len) -> i32`
 
@@ -246,13 +245,13 @@ Shows a native notification. Requires `notifications = ["show"]`.
 | code | meaning                                        |
 |------|------------------------------------------------|
 | 0    | ok                                             |
-| -1   | denied — capability not granted in the manifest|
-| -2   | bad args — ptr/len out of bounds or not utf-8  |
+| -1   | denied: capability not granted in the manifest |
+| -2   | bad args: ptr/len out of bounds or not utf-8   |
 | -3   | the host operation itself failed               |
 
 ### `fetch(url_ptr, url_len) -> i64`
 
-Performs a **blocking** HTTP(S) GET and writes the response body into the
+Performs a blocking HTTPS GET and writes the response body into the
 plugin's linear memory via the exported `capscr_alloc`, returning the location
 packed as `(ptr << 32) | len`. A return value of `0` means failure or denial
 (check the host log). Decode in the plugin with
@@ -260,16 +259,16 @@ packed as `(ptr << 32) | len`. A return value of `0` means failure or denial
 
 Requires `fetch = [...patterns...]`, where each pattern is matched against the
 full request URL: a trailing `*` is a prefix wildcard, otherwise it's an exact
-match (no regex, no path-segment globbing). The URL must be `https` — cleartext
-`http` is rejected, matching the upload destinations.
-Patterns match on the raw string prefix, so include the path separator —
+match (no regex, no path-segment globbing). The URL must be `https`, as for
+upload destinations.
+Patterns match on the raw string prefix, so include the path separator:
 `https://api.example.com/*` is host-scoped, but `https://api.example.com*` would
 also match `https://api.example.com.attacker.test/`.
 
 Safety bounds:
 
-- the same SSRF guard as the upload path — private, loopback, link-local, and
-  cloud-metadata addresses are rejected, and DNS is resolved twice to defeat
+- the same SSRF guard as the upload path: private, loopback, link-local, and
+  cloud-metadata addresses are rejected, and DNS is resolved twice to catch
   rebinding
 - non-web ports (22, 23, 25, 445, 3306, 6379, …) are refused, so a plugin
   can't use fetch to probe service reachability
@@ -278,17 +277,17 @@ Safety bounds:
 - a single fetch is bounded by a 10s timeout; the per-hook epoch budget is
   refreshed afterwards so the plugin isn't trapped the instant it resumes
 - all fetches within one hook call share a 15s aggregate wall-clock budget, and
-  each call is shortened to whatever budget remains — so a fetch loop can't hold
-  the dispatch thread (and the plugin-manager lock) open indefinitely
+  each call is shortened to whatever budget remains, so a fetch loop can't hold
+  the dispatch thread and the plugin-manager lock open
 
 ### `fetch_post(url_ptr, url_len, ctype_ptr, ctype_len, body_ptr, body_len) -> i64`
 
 POST sibling of `fetch`, for webhook-style plugins (Discord/Slack notifiers,
 pastebin uploads). Sends `body` with the given content-type and returns the
-response body packed as `(ptr << 32) | len`, `0` on failure/denial — same as
+response body packed as `(ptr << 32) | len`, `0` on failure or denial, like
 `fetch`. Pass `ctype_len = 0` to omit the content-type header.
 
-It shares everything with `fetch`: the `fetch` capability + URL-pattern match,
+It follows the same rules as `fetch`: the `fetch` capability + URL-pattern match,
 the https-only / blocked-port / SSRF guards, disabled redirects, the 1 MiB
 response cap, and the per-hook time budget. The request body is also capped at
 1 MiB.
@@ -297,11 +296,10 @@ response cap, and the per-hook time budget. The request body is also capped at
 
 Looks up `key` in the plugin's own config and writes the value into guest memory
 via `capscr_alloc`, returning the packed `(ptr << 32) | len`. Returns `0` if the
-key is absent (or the args are bad). Always available — no capability — since a
-plugin reading its own user-authored config is benign.
+key is absent (or the args are bad). Needs no capability.
 
 The config lives at `<plugins-dir>/<plugin-id>/config.toml`, a flat table the
-**user** edits (the sandbox has no filesystem, so this is how a plugin receives
+user edits (the sandbox has no filesystem, so this is how a plugin receives
 settings such as webhook URLs, styling and thresholds). The host reads it every time
 plugins load (at launch, on the plugins tab's reload, and after a settings save)
 and stringifies scalar values, e.g.:
@@ -376,16 +374,12 @@ copy `target/wasm32-unknown-unknown/release/your_crate.wasm` to
 `<plugins-dir>/<id>/plugin.wasm`, write the `plugin.toml`, then press reload
 on the plugins tab (or restart capscr) to load it.
 
-## current limits + roadmap
+## limits
 
-- host imports today: `log`, `clipboard_write_text`, `notify`, `fetch`,
-  `fetch_post`, `config_get`. more arrive incrementally
-- `on_capture` receives full pixels and can cancel/replace; `fetch`/`fetch_post`
-  cover HTTP(S) GET/POST (no custom headers beyond content-type yet, so
-  upload plugins pass auth tokens in the URL or form fields)
-- capabilities for `clipboard`, `notifications`, `fetch`, `image` and
-  `upload` are enforced; other declared capabilities are still informational
-- per-hook fuel limit and epoch-deadline trap are active; fuel is fixed per
-  hook and `time_slice_ms` only tunes the epoch deadline (500 ms by default,
-  capped at 2000 ms)
-- only `runtime.type = "wasm"` accepted; a native loader is not planned
+- capabilities other than `clipboard`, `notifications`, `fetch`, `image` and
+  `upload` are informational and not enforced
+- `fetch_post` can't set headers other than the content type, so upload plugins
+  pass auth tokens in the URL or in form fields
+- each hook runs with a fixed fuel limit and an epoch deadline. `time_slice_ms`
+  changes only the deadline (500 ms by default, 2000 ms at most)
+- `runtime.type` must be `"wasm"`. a native loader is not planned
