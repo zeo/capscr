@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use gif::{Encoder, Frame, Repeat};
 use image::RgbaImage;
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -647,14 +648,14 @@ fn save_gif_ffmpeg(
                 }
             };
             let frame = if frame.dimensions() != (in_width, in_height) {
-                image::imageops::resize(
-                    &frame,
+                Cow::Owned(image::imageops::resize(
+                    frame,
                     in_width,
                     in_height,
                     image::imageops::FilterType::Triangle,
-                )
+                ))
             } else {
-                frame
+                Cow::Borrowed(frame)
             };
             for _ in 0..count {
                 if let Err(e) = std::io::Write::write_all(&mut stdin, frame.as_raw()) {
@@ -1158,10 +1159,10 @@ impl GifRecorder {
                         match sink_guard.as_mut() {
                             Some(FrameSink::Gif { spool, .. }) => {
                                 // Every 30th duplicate still carries timing.
-                                let result = if unchanged {
-                                    spool.repeat_last(at)
-                                } else {
-                                    spool.push(image.as_ref(), at)
+                                let result = match &last_frame {
+                                    Some(_) if unchanged => spool.repeat_last(at),
+                                    Some(last) => spool.push_after(last, &image, at),
+                                    None => spool.push(&image, at),
                                 };
                                 match result {
                                     Ok(true) => frames_kept += 1,
@@ -1330,21 +1331,12 @@ impl GifRecorder {
         };
 
         let mut global = None;
-        let mut spare = None;
         if opts.palette == GifPalette::Global {
             let num_frames = spool.len();
             let mut samples = Vec::new();
-            let mut last_sample = 0;
+            // Duplicate samples keep their weight in the palette.
             for i in (0..num_frames).step_by((num_frames / 15).max(1)) {
-                // Keep duplicate samples and their weight in the palette;
-                // only skip the redundant read of the same stored bytes.
-                let frame = match spare {
-                    Some(frame) if spool.shares_payload(last_sample, i) => frame,
-                    other => spool.read_frame_reusing(i, other)?,
-                };
-                last_sample = i;
-                sample_pixels(frame.as_raw(), &mut samples);
-                spare = Some(frame);
+                sample_pixels(spool.read_frame(i)?.as_raw(), &mut samples);
             }
             global = Some(Quantizer::new(&samples, colors));
         }
@@ -1375,7 +1367,7 @@ impl GifRecorder {
             let mut previous_idx = 0;
             for (frame_idx, &delay) in delays.iter().enumerate() {
                 // 0-delay frames were folded into a neighbour by the schedule;
-                // skipping them here also skips their disk read + quantize cost
+                // skipping them here also skips their quantize cost
                 if delay == 0 {
                     continue;
                 }
@@ -1393,19 +1385,17 @@ impl GifRecorder {
                         delay,
                         dispose: gif::DisposalMethod::Keep,
                         transparent: Some(skip),
-                        buffer: std::borrow::Cow::Borrowed(&[skip]),
+                        buffer: Cow::Borrowed(&[skip]),
                         ..Default::default()
                     })?;
                     continue;
                 }
                 previous_idx = frame_idx;
-                let frame = spool.read_frame_reusing(frame_idx, spare.take())?;
+                let frame = spool.read_frame(frame_idx)?;
                 let frame = if frame.dimensions() != (out_width, out_height) {
-                    let resized = image::imageops::resize(&frame, out_width, out_height, filter);
-                    spare = Some(frame);
-                    resized
+                    Cow::Owned(image::imageops::resize(frame, out_width, out_height, filter))
                 } else {
-                    frame
+                    Cow::Borrowed(frame)
                 };
 
                 let mut local = None;
@@ -1435,17 +1425,20 @@ impl GifRecorder {
                     dispose: gif::DisposalMethod::Keep,
                     transparent: opts.diff_frames.then_some(skip),
                     palette: local.map(|q| with_skip(q.palette)),
-                    buffer: std::borrow::Cow::Owned(buffer),
+                    buffer: Cow::Owned(buffer),
                     ..Default::default()
                 })?;
-                // Reuse the original input after scaling; otherwise recycle
-                // the newest image that isn't needed for the next delta.
-                let retired = if opts.diff_frames {
-                    previous.replace(frame)
-                } else {
-                    Some(frame)
-                };
-                spare = spare.or(retired);
+                if opts.diff_frames {
+                    match (frame, &mut previous) {
+                        // only the rows quantize_frame found changed differ
+                        (Cow::Borrowed(frame), Some(previous)) => {
+                            let stride = out_width as usize * 4;
+                            let rows = top as usize * stride..(top + height) as usize * stride;
+                            previous.as_mut()[rows.clone()].copy_from_slice(&frame.as_raw()[rows]);
+                        }
+                        (frame, previous) => *previous = Some(frame.into_owned()),
+                    }
+                }
             }
             // Report trailer and final write errors before the size check;
             // dropping either writer would silently ignore them.
@@ -2383,9 +2376,11 @@ mod tests {
         });
         let mut spool = FrameSpool::create().unwrap();
         for (i, frame) in frames.iter().enumerate() {
-            spool
-                .push(frame, Duration::from_millis(i as u64 * 100))
-                .unwrap();
+            let at = Duration::from_millis(i as u64 * 100);
+            match i.checked_sub(1) {
+                Some(last) => spool.push_after(&frames[last], frame, at).unwrap(),
+                None => spool.push(frame, at).unwrap(),
+            };
         }
         *recorder.sink.lock().unwrap() = Some(FrameSink::Gif {
             spool,
