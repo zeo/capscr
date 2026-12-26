@@ -2,10 +2,11 @@ use anyhow::{anyhow, Result};
 use gif::{Encoder, Frame, Repeat};
 use image::RgbaImage;
 use std::borrow::Cow;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -104,6 +105,7 @@ fn region_within_monitor(rect: Rectangle, monitor: &MonitorInfo) -> bool {
         && rect_bottom <= monitor_bottom
 }
 
+use super::lzw::Lzw;
 use super::mp4_stream::{ffmpeg_command, Mp4Streamer};
 use super::spool::FrameSpool;
 use super::{RecordingFormat, RecordingSettings, RecordingState, StopReason};
@@ -461,6 +463,25 @@ fn quantize_frame(
         }
     }
     (left as u32, top as u32, w as u32, h as u32, out)
+}
+
+fn write_frames(
+    mut encoder: Encoder<BufWriter<File>>,
+    frames: Receiver<Frame<'static>>,
+) -> Result<()> {
+    let mut lzw = Lzw::new();
+    let mut compressed = Vec::new();
+    for frame in frames {
+        lzw.compress(&frame.buffer, &mut compressed);
+        encoder.write_lzw_pre_encoded_frame(&Frame {
+            buffer: Cow::Borrowed(&compressed),
+            ..frame
+        })?;
+    }
+    // Report trailer and final write errors before the size check;
+    // dropping either writer would silently ignore them.
+    encoder.into_inner()?.flush()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1345,9 +1366,8 @@ impl GifRecorder {
             .map(|q| with_skip(q.palette.clone()))
             .unwrap_or_default();
 
-        {
-            use std::io::{BufWriter, Write};
-
+        // compressing runs beside quantizing, which takes about twice as long
+        thread::scope(|scope| -> Result<()> {
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -1362,6 +1382,12 @@ impl GifRecorder {
                 &global_palette,
             )?;
             encoder.set_repeat(Repeat::Infinite)?;
+            let (frames, queue) = sync_channel(0);
+            let writer = scope.spawn(move || {
+                #[cfg(windows)]
+                let _priority = BelowNormalPriority::enter();
+                write_frames(encoder, queue)
+            });
 
             let mut previous: Option<RgbaImage> = None;
             let mut previous_idx = 0;
@@ -1379,15 +1405,18 @@ impl GifRecorder {
                     && previous.is_some()
                     && spool.shares_payload(previous_idx, frame_idx)
                 {
-                    encoder.write_frame(&Frame {
+                    let repeat = Frame {
                         width: 1,
                         height: 1,
                         delay,
                         dispose: gif::DisposalMethod::Keep,
                         transparent: Some(skip),
-                        buffer: Cow::Borrowed(&[skip]),
+                        buffer: Cow::Owned(vec![skip]),
                         ..Default::default()
-                    })?;
+                    };
+                    if frames.send(repeat).is_err() {
+                        break;
+                    }
                     continue;
                 }
                 previous_idx = frame_idx;
@@ -1416,7 +1445,7 @@ impl GifRecorder {
                     keep,
                 );
 
-                encoder.write_frame(&Frame {
+                let indexed = Frame {
                     width: width as u16,
                     height: height as u16,
                     left: left as u16,
@@ -1427,7 +1456,11 @@ impl GifRecorder {
                     palette: local.map(|q| with_skip(q.palette)),
                     buffer: Cow::Owned(buffer),
                     ..Default::default()
-                })?;
+                };
+                // the writer only hangs up early on an error, which it returns below
+                if frames.send(indexed).is_err() {
+                    break;
+                }
                 if opts.diff_frames {
                     match (frame, &mut previous) {
                         // only the rows quantize_frame found changed differ
@@ -1440,10 +1473,11 @@ impl GifRecorder {
                     }
                 }
             }
-            // Report trailer and final write errors before the size check;
-            // dropping either writer would silently ignore them.
-            encoder.into_inner()?.flush()?;
-        }
+            drop(frames);
+            writer
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })?;
 
         self.finish_gif(path)
     }
@@ -2182,6 +2216,30 @@ mod tests {
 
         assert_eq!(frames, 1);
         assert_eq!(total_cs, 100);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gif_save_reports_a_full_disk() {
+        let recorder = GifRecorder::new(RecordingSettings::default());
+        {
+            let mut spool = FrameSpool::create().unwrap();
+            for i in 0..20u32 {
+                let image = RgbaImage::from_fn(320, 200, |x, y| {
+                    let noise = (x * 31 + y * 17 + i * 101).wrapping_mul(0x9E37_79B1);
+                    image::Rgba([(noise >> 24) as u8, (noise >> 16) as u8, 90, 255])
+                });
+                spool
+                    .push(&image, Duration::from_millis(i as u64 * 66))
+                    .unwrap();
+            }
+            *recorder.sink.lock().unwrap() = Some(FrameSink::Gif {
+                spool,
+                capture_end: None,
+            });
+        }
+        let error = format!("{:#}", recorder.save("/dev/full").unwrap_err());
+        assert!(error.contains("No space left"), "{error}");
     }
 
     #[test]

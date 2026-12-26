@@ -1,4 +1,5 @@
 mod gif_encoder;
+mod lzw;
 mod mp4_stream;
 mod spool;
 
