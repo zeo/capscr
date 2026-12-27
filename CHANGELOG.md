@@ -2,6 +2,26 @@
 
 format follows [keep-a-changelog](https://keepachangelog.com/en/1.1.0/) loosely. dates are release-tag dates.
 
+## [0.7.1] - 2026-12-27
+
+### security
+- wasmtime 50.0.5, for RUSTSEC-2026-0691, RUSTSEC-2026-0692 and RUSTSEC-2026-0693. capscr doesn't build the features they affect
+
+### fixed
+- a capture or export that fails partway keeps what did succeed
+- mp4 recordings no longer lose the first moments of movement after the screen stood still
+- hub shortcuts stay out of open dialogs, and recording bar shortcuts stay off focused controls
+- the editor keeps a drag with the pointer that started it, and export messages with the capture they belong to
+- pinned image controls work from the keyboard
+- an empty history shows the capture shortcuts you set
+
+### changed
+- png saves and uploads compress repeated content and drop an unused alpha channel, so files are smaller with the same pixels; encoding takes a little longer
+- gif recordings save in under half the time with the built-in encoder, and the temporary file holds only the pixels that changed
+- windows: the area selector repaints only what a mouse move changes
+- linux: x11 recordings read frames through shared memory
+- history filename searches narrow the previous results as you type
+
 ## [0.7.0] - 2026-12-17
 
 ### fixed
