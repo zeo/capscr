@@ -23,5 +23,8 @@
     "vite": "^8.2.2",
     "vite-plugin-solid": "^2.11.14",
     "vitest": "^5.1.0"
+  },
+  "overrides": {
+    "parse5": "^8.1.1"
   }
 }
