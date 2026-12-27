@@ -35,7 +35,7 @@ interface SharedDrag {
 }
 
 export function Selector() {
-  let backdrop!: HTMLCanvasElement;
+  let backdrop!: HTMLImageElement;
   let root!: HTMLDivElement;
   let outline!: HTMLDivElement;
   let sizeLabel!: HTMLDivElement;
@@ -44,7 +44,8 @@ export function Selector() {
 
   let ctxInfo: SelectorContext | null = null;
   let frame: HTMLImageElement | null = null;
-  let frameData: ImageData | null = null;
+  let framePixels: CanvasRenderingContext2D | null = null;
+  const loupePatch = document.createElement("canvas");
   let frameLoading: Promise<void> | null = null;
   let cursorX = -1;
   let cursorY = -1;
@@ -141,12 +142,24 @@ export function Selector() {
     );
   };
 
+  // only the color loupe and picker read pixels, so most captures never pay for this copy
+  const readFrame = (x: number, y: number, width: number, height: number) => {
+    if (!framePixels && frame && ctxInfo) {
+      const canvas = document.createElement("canvas");
+      canvas.width = ctxInfo.frame_width;
+      canvas.height = ctxInfo.frame_height;
+      framePixels = canvas.getContext("2d");
+      framePixels?.drawImage(frame, 0, 0);
+    }
+    return framePixels?.getImageData(x, y, width, height) ?? null;
+  };
+
   const pixelAt = (x: number, y: number): [number, number, number] => {
-    if (!frameData || x < 0 || y < 0 || x >= frameData.width || y >= frameData.height) {
+    if (!ctxInfo || x < 0 || y < 0 || x >= ctxInfo.frame_width || y >= ctxInfo.frame_height) {
       return [0, 0, 0];
     }
-    const offset = (y * frameData.width + x) * 4;
-    return [frameData.data[offset], frameData.data[offset + 1], frameData.data[offset + 2]];
+    const [r, g, b] = readFrame(x, y, 1, 1)?.data ?? [0, 0, 0];
+    return [r, g, b];
   };
 
   const position = (element: HTMLElement, left: number, top: number, width: number, height: number) => {
@@ -156,32 +169,20 @@ export function Selector() {
     element.style.height = `${Math.max(0, height)}px`;
   };
 
-  const paintBackdrop = () => {
-    if (!frame || !ctxInfo) return;
-    backdrop.width = ctxInfo.frame_width;
-    backdrop.height = ctxInfo.frame_height;
-    const g = backdrop.getContext("2d");
-    if (!g) return;
-    g.drawImage(frame, 0, 0);
-    if (!frameData) {
-      frameData = g.getImageData(0, 0, ctxInfo.frame_width, ctxInfo.frame_height);
-    }
-  };
-
   const loadFrame = () => {
     if (frame) return Promise.resolve();
     if (frameLoading) return frameLoading;
     frameLoading = (async () => {
       if (!ctxInfo) return;
       const path = await invoke<string>("selector_frame");
-      const img = new Image();
       await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error("selector frame image failed to load"));
-        img.src = fileSrc(path);
+        backdrop.onload = () => resolve();
+        backdrop.onerror = () => reject(new Error("selector frame image failed to load"));
+        // without cors the files-origin image taints a canvas and reading its pixels throws
+        backdrop.crossOrigin = "anonymous";
+        backdrop.src = fileSrc(path);
       });
-      frame = img;
-      paintBackdrop();
+      frame = backdrop;
       schedule();
     })();
     return frameLoading;
@@ -215,8 +216,26 @@ export function Selector() {
     const sourceY = Math.max(0, Math.min(cursorY - sourceHeight / 2, ctxInfo.frame_height - sourceHeight));
     const g = loupe.getContext("2d");
     if (!g) return;
+    // drawing from the frame itself converts all of it on every move
+    const patchX = Math.floor(sourceX);
+    const patchY = Math.floor(sourceY);
+    const patch = readFrame(patchX, patchY, sourceWidth + 1, sourceHeight + 1);
+    if (!patch) return;
+    loupePatch.width = patch.width;
+    loupePatch.height = patch.height;
+    loupePatch.getContext("2d")?.putImageData(patch, 0, 0);
     g.imageSmoothingEnabled = false;
-    g.drawImage(frame, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, size, size);
+    g.drawImage(
+      loupePatch,
+      sourceX - patchX,
+      sourceY - patchY,
+      sourceWidth,
+      sourceHeight,
+      0,
+      0,
+      size,
+      size,
+    );
     g.strokeStyle = "#808080";
     g.lineWidth = dpr;
     g.beginPath();
@@ -452,11 +471,6 @@ export function Selector() {
     finish({ kind: "cancelled" });
   };
 
-  const onResize = () => {
-    paintBackdrop();
-    schedule();
-  };
-
   onMount(async () => {
     document.body.style.cursor = "crosshair";
     dragChannel.onmessage = (event: MessageEvent<SharedDrag>) => {
@@ -485,7 +499,7 @@ export function Selector() {
     }
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("resize", onResize);
+    window.addEventListener("resize", schedule);
     schedule();
   });
 
@@ -493,7 +507,7 @@ export function Selector() {
     document.body.style.cursor = "";
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
-    window.removeEventListener("resize", onResize);
+    window.removeEventListener("resize", schedule);
     frame = null;
     dragChannel.close();
     if (raf) cancelAnimationFrame(raf);
@@ -510,7 +524,7 @@ export function Selector() {
       onWheel={onWheel}
       onContextMenu={onContextMenu}
     >
-      <canvas ref={backdrop} class="selector-backdrop" />
+      <img ref={backdrop} class="selector-backdrop" alt="" draggable={false} />
       <div ref={outline} class="selector-outline" />
       <div ref={sizeLabel} class="selector-label" />
       <canvas ref={loupe} class="selector-loupe" />

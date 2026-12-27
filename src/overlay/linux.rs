@@ -646,18 +646,13 @@ pub fn selector_frame(label: &str) -> Result<String, String> {
         "{label}-{}.png",
         uuid::Uuid::new_v4().as_simple()
     ));
-    let mut file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
-    let encoder = image::codecs::png::PngEncoder::new_with_quality(
-        &mut file,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::NoFilter,
-    );
-    image::ImageEncoder::write_image(
-        encoder,
-        frame.as_raw(),
-        frame.width(),
-        frame.height(),
-        image::ExtendedColorType::Rgba8,
+    let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+    // unfiltered, the fast deflate mode packs almost nothing and the page is slow to decode it
+    crate::clipboard::write_png_with(
+        file,
+        &frame,
+        png::DeflateCompression::FdeflateUltraFast,
+        png::Filter::Up,
     )
     .map_err(|error| error.to_string())?;
     if let Some(active) = ACTIVE.lock().unwrap().as_mut() {

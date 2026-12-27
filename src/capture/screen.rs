@@ -99,8 +99,6 @@ impl ScreenCapture {
             return super::portal_whole_desktop();
         }
 
-        let mut combined = RgbaImage::new(total_width, total_height);
-
         // capture monitors concurrently when there's more than one: the
         // per-monitor readbacks overlap and the work spreads across cores.
         // windows HDR captures serialise on HDR_CAPTURE_LOCK inside
@@ -108,7 +106,13 @@ impl ScreenCapture {
         // own mutex, and each worker forces par_convert serial
         // (capture_serial) so the inner pixel conversions don't
         // oversubscribe. a single monitor stays on the calling thread.
-        let captured: Vec<Option<RgbaImage>> = if monitors.len() > 1 {
+        let captured: Vec<Option<RgbaImage>> = if let [monitor] = monitors.as_slice() {
+            match super::capture_one_monitor(monitor) {
+                // a lone monitor's grab already is the whole desktop
+                Ok(img) if img.dimensions() == (total_width, total_height) => return Ok(img),
+                grab => vec![grab.ok()],
+            }
+        } else {
             std::thread::scope(|s| {
                 let handles: Vec<_> = monitors
                     .iter()
@@ -123,10 +127,9 @@ impl ScreenCapture {
                     .map(|h| h.join().unwrap_or(None))
                     .collect()
             })
-        } else {
-            vec![super::capture_one_monitor(&monitors[0]).ok()]
         };
 
+        let mut combined = RgbaImage::new(total_width, total_height);
         for (monitor, img) in monitors.iter().zip(captured) {
             let Some(img) = img else {
                 tracing::warn!(

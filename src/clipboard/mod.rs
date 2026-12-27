@@ -398,6 +398,20 @@ pub(crate) fn write_png(
     writer: impl std::io::Write,
     image: &RgbaImage,
 ) -> std::result::Result<(), png::EncodingError> {
+    write_png_with(
+        writer,
+        image,
+        png::DeflateCompression::Level(3),
+        png::Filter::Adaptive,
+    )
+}
+
+pub(crate) fn write_png_with(
+    writer: impl std::io::Write,
+    image: &RgbaImage,
+    deflate: png::DeflateCompression,
+    filter: png::Filter,
+) -> std::result::Result<(), png::EncodingError> {
     use std::io::Write;
 
     let opaque = image.pixels().all(|pixel| pixel[3] == u8::MAX);
@@ -407,8 +421,8 @@ pub(crate) fn write_png(
     } else {
         png::ColorType::Rgba
     });
-    encoder.set_deflate_compression(png::DeflateCompression::Level(3));
-    encoder.set_filter(png::Filter::Adaptive);
+    encoder.set_deflate_compression(deflate);
+    encoder.set_filter(filter);
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(64 * 1024)?;
     let mut rgb = vec![[0; 3]; if opaque { image.width() as usize } else { 0 }];
@@ -624,19 +638,26 @@ mod tests {
 
     #[test]
     fn png_keeps_every_pixel_and_drops_only_opaque_alpha() {
-        for alpha in [255, 254] {
+        use png::{DeflateCompression, Filter};
+
+        for (alpha, deflate, filter) in [
+            (255, DeflateCompression::Level(3), Filter::Adaptive),
+            (254, DeflateCompression::Level(3), Filter::Adaptive),
+            (255, DeflateCompression::FdeflateUltraFast, Filter::Up),
+            (254, DeflateCompression::FdeflateUltraFast, Filter::Up),
+        ] {
             let mut image = RgbaImage::from_fn(37, 23, |x, y| {
                 image::Rgba([(x * 7) as u8, (y * 11) as u8, (x ^ y) as u8, 255])
             });
             image.put_pixel(36, 22, image::Rgba([1, 2, 3, alpha]));
             let mut png = Vec::new();
-            write_png(&mut png, &image).unwrap();
+            write_png_with(&mut png, &image, deflate, filter).unwrap();
             let decoded = image::load_from_memory(&png).unwrap();
             assert_eq!(decoded.color().has_alpha(), alpha != 255);
             assert_eq!(decoded.into_rgba8(), image);
 
             let mut full = vec![0; png.len() - 1];
-            assert!(write_png(full.as_mut_slice(), &image).is_err());
+            assert!(write_png_with(full.as_mut_slice(), &image, deflate, filter).is_err());
         }
     }
 

@@ -1241,8 +1241,18 @@ pub fn capture_one_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
     Ok(img)
 }
 
+// xcap reads the pixels back over the socket. at scale 1 its monitor rect is in
+// root pixels, which shared memory delivers in a fraction of the time
+#[cfg(target_os = "linux")]
+fn grab_unscaled_x11(screen: &xcap::Monitor, monitor: &MonitorInfo) -> Result<RgbaImage> {
+    if screen.scale_factor()? != 1.0 {
+        return Err(anyhow::anyhow!("the monitor is scaled"));
+    }
+    X11RegionGrabber::new()?.grab(monitor.x, monitor.y, monitor.width, monitor.height)
+}
+
 // capture a single monitor as an oriented, opaque RGBA image. no HDR surface
-// exists on this platform yet, so every monitor goes through xcap; the same
+// exists on this platform yet, so every monitor is grabbed as sdr; the same
 // black-frame/opacity guards as the Windows path keep a failed grab from
 // silently producing an empty capture.
 #[cfg(not(windows))]
@@ -1259,7 +1269,9 @@ pub fn capture_one_monitor(monitor: &MonitorInfo) -> Result<RgbaImage> {
     }
     #[cfg(target_os = "linux")]
     let raw = match find_xcap_monitor(monitor.id) {
-        Ok(screen) => match screen.capture_image() {
+        Ok(screen) => match grab_unscaled_x11(&screen, monitor)
+            .or_else(|_| screen.capture_image().map_err(anyhow::Error::from))
+        {
             Ok(img) => img,
             Err(e) if portal::is_wayland_session() => {
                 tracing::warn!("xcap wayland capture failed ({e}); using compositor grab");
