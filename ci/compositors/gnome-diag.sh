@@ -22,6 +22,8 @@ repo="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
 
 out="$runtime/diag.txt"
 ext_out="$runtime/extension.txt"
+own_out="$runtime/extension-own.txt"
+other_out="$runtime/extension-other.txt"
 session="$runtime/session.sh"
 cat > "$session" <<EOF
 #!/usr/bin/env bash
@@ -33,6 +35,14 @@ export XDG_CONFIG_HOME="$runtime/config"
 extdir="$runtime/data/gnome-shell/extensions/capscr@rot.lt"
 mkdir -p "\$extdir" "$runtime/config"
 cp "$repo/linux/gnome-extension/extension.js" "$repo/linux/gnome-extension/metadata.json" "\$extdir/"
+
+# the extension answers only the program capscr.desktop starts, so a copy of
+# gdbus stands in for the installed capscr, quoted as the installer writes it
+own="$runtime/bin/capscr"
+mkdir -p "$runtime/bin" "$runtime/data/applications"
+cp "\$(readlink -f "\$(command -v gdbus)")" "\$own"
+printf '[Desktop Entry]\nType=Application\nName=capscr\nExec="%s"\n' "\$own" \
+    > "$runtime/data/applications/capscr.desktop"
 
 # portal + pipewire stack for the screencast/screenshot paths
 /usr/libexec/pipewire &
@@ -61,9 +71,13 @@ timeout 30 "$CAPSCR_BIN" --wayland-diag > "$out" 2>&1 || true
         -m org.gnome.Shell.Extensions.GetExtensionInfo "capscr@rot.lt" || true
     gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell/Extensions/Capscr \
         -m org.freedesktop.DBus.Properties.Get org.gnome.Shell.Extensions.Capscr Version || true
-    gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell/Extensions/Capscr \
-        -m org.gnome.Shell.Extensions.Capscr.ListWindows || true
 } > "$ext_out" 2>&1
+for method in ListWindows "CaptureWindow 1" "PlaceAbove token 0 0"; do
+    "\$own" call --session -d org.gnome.Shell -o /org/gnome/Shell/Extensions/Capscr \
+        -m org.gnome.Shell.Extensions.Capscr.\$method >> "$own_out" 2>&1 || true
+    gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell/Extensions/Capscr \
+        -m org.gnome.Shell.Extensions.Capscr.\$method >> "$other_out" 2>&1 || true
+done
 kill \$shell_pid 2>/dev/null || true
 EOF
 chmod +x "$session"
@@ -87,5 +101,11 @@ echo "--- companion extension ---"
 cat "$ext_out" || true
 grep -Eq "'state': <(uint32 )?1(\.0)?>" "$ext_out" || { echo "FAIL: companion extension not active"; exit 1; }
 grep -q "uint32 1" "$ext_out" || { echo "FAIL: companion version property unanswered"; exit 1; }
-grep -q "\[" "$ext_out" || { echo "FAIL: companion ListWindows returned no JSON"; exit 1; }
-echo "PASS: companion extension active and answering"
+echo "- to the installed capscr -"
+cat "$own_out"
+echo "- to another program -"
+cat "$other_out"
+grep -q "\[" "$own_out" || { echo "FAIL: companion ListWindows returned no JSON"; exit 1; }
+if grep -q "only the installed capscr" "$own_out"; then echo "FAIL: companion refused capscr"; exit 1; fi
+[ "$(grep -c "only the installed capscr" "$other_out")" -eq 3 ] || { echo "FAIL: companion answered another program"; exit 1; }
+echo "PASS: companion extension active and answering only capscr"
