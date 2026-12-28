@@ -274,8 +274,8 @@ Safety bounds:
   can't use fetch to probe service reachability
 - HTTP redirects are disabled, so a `30x` can't escape the host allowlist
 - the response body is capped at 1 MiB
-- a single fetch is bounded by a 10s timeout; the per-hook epoch budget is
-  refreshed afterwards so the plugin isn't trapped the instant it resumes
+- a single fetch is bounded by a 10s timeout; time spent in it doesn't count
+  against the hook's time slice, and the plugin resumes with what was left of it
 - all fetches within one hook call share a 15s aggregate wall-clock budget, and
   each call is shortened to whatever budget remains, so a fetch loop can't hold
   the dispatch thread and the plugin-manager lock open

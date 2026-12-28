@@ -17,6 +17,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 Gio._promisify(Shell.Screenshot, 'composite_to_stream');
+Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const IFACE = `
@@ -47,8 +48,48 @@ function isCapscrWindow(win) {
     return CAPSCR_WM_CLASSES.includes(wmClass) || CAPSCR_WM_CLASSES.includes(appId);
 }
 
+// the installed capscr, from the desktop entry. its Exec may be quoted, which
+// get_executable() leaves in place
+function capscrExecutable(appInfo) {
+    try {
+        const [, argv] = GLib.shell_parse_argv(appInfo.get_commandline());
+        return GLib.find_program_in_path(argv[0]);
+    } catch {
+        return null;
+    }
+}
+
+function fileId(path) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'unix::device,unix::inode', Gio.FileQueryInfoFlags.NONE, null);
+        return `${info.get_attribute_uint32('unix::device')}:${info.get_attribute_uint64('unix::inode')}`;
+    } catch {
+        return null;
+    }
+}
+
+// these methods hand out what mutter keeps from ordinary clients, so only the
+// installed capscr may call them, not whatever else is on the session bus
+async function isCapscr(sender, executable) {
+    if (!executable)
+        return false;
+    const reply = await Gio.DBus.session.call(
+        'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+        'GetConnectionUnixProcessID', new GLib.Variant('(s)', [sender]),
+        new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, -1, null);
+    const [pid] = reply.deepUnpack();
+    const running = `/proc/${pid}/exe`;
+    const id = fileId(running);
+    if (id !== null && id === fileId(executable))
+        return true;
+    // an update replaces the file under a capscr that is still running
+    return GLib.file_read_link(running) === `${executable} (deleted)`;
+}
+
 class CapscrService {
-    constructor() {
+    constructor(executable) {
+        this._executable = executable;
         // capscr windows awaiting placement: two pins share one title, so
         // each PlaceAbove call binds to the next matching window that hasn't
         // been placed yet, queueing when the window hasn't mapped yet
@@ -79,7 +120,33 @@ class CapscrService {
         return global.display.sort_windows_by_stacking(windows).reverse();
     }
 
-    ListWindows() {
+    // run `answer` for capscr and refuse anyone else
+    async _serve(invocation, answer) {
+        const refuse = message => invocation.return_dbus_error(
+            'org.gnome.Shell.Extensions.Capscr.Error', message);
+        try {
+            if (await isCapscr(invocation.get_sender(), this._executable))
+                invocation.return_value(await answer());
+            else
+                refuse('only the installed capscr may call this');
+        } catch (e) {
+            refuse(String(e));
+        }
+    }
+
+    ListWindowsAsync(_params, invocation) {
+        return this._serve(invocation, () => new GLib.Variant('(s)', [this._listWindows()]));
+    }
+
+    CaptureWindowAsync([id], invocation) {
+        return this._serve(invocation, async () => new GLib.Variant('(s)', [await this._captureWindow(id)]));
+    }
+
+    PlaceAboveAsync([titleToken, x, y], invocation) {
+        return this._serve(invocation, () => new GLib.Variant('(b)', [this._placeAbove(titleToken, x, y)]));
+    }
+
+    _listWindows() {
         const list = this._eligible().map(win => {
             const frame = win.get_frame_rect();
             return {
@@ -99,47 +166,38 @@ class CapscrService {
     // paint the window's own actor offscreen, so the pixels are the window's
     // content even where another window covers it on screen, then crop the
     // shadow margin away by compositing only the frame rect
-    async CaptureWindowAsync(params, invocation) {
-        try {
-            const [id] = params;
-            const win = this._eligible().find(w => w.get_id() === Number(id));
-            if (!win) {
-                invocation.return_dbus_error(
-                    'org.gnome.Shell.Extensions.Capscr.Error', `no window with id ${id}`);
-                return;
-            }
-            const actor = win.get_compositor_private();
-            const content = actor.paint_to_content(null);
-            const texture = content.get_texture();
-            const frame = win.get_frame_rect();
-            const buffer = win.get_buffer_rect();
-            const scale = actor.get_resource_scale();
-            const path = GLib.build_filenamev([
-                GLib.get_user_runtime_dir(),
-                `capscr-window-${id}-${GLib.get_monotonic_time()}.png`,
-            ]);
-            const file = Gio.File.new_for_path(path);
-            const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
-            await Shell.Screenshot.composite_to_stream(
-                texture,
-                Math.round((frame.x - buffer.x) * scale),
-                Math.round((frame.y - buffer.y) * scale),
-                Math.round(frame.width * scale),
-                Math.round(frame.height * scale),
-                scale,
-                null, 0, 0, 1,
-                stream);
-            stream.close(null);
-            invocation.return_value(new GLib.Variant('(s)', [path]));
-        } catch (e) {
-            invocation.return_dbus_error(
-                'org.gnome.Shell.Extensions.Capscr.Error', String(e));
-        }
+    async _captureWindow(id) {
+        const win = this._eligible().find(w => w.get_id() === Number(id));
+        if (!win)
+            throw new Error(`no window with id ${id}`);
+        const actor = win.get_compositor_private();
+        const content = actor.paint_to_content(null);
+        const texture = content.get_texture();
+        const frame = win.get_frame_rect();
+        const buffer = win.get_buffer_rect();
+        const scale = actor.get_resource_scale();
+        const path = GLib.build_filenamev([
+            GLib.get_user_runtime_dir(),
+            `capscr-window-${id}-${GLib.get_monotonic_time()}.png`,
+        ]);
+        const file = Gio.File.new_for_path(path);
+        const stream = file.replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
+        await Shell.Screenshot.composite_to_stream(
+            texture,
+            Math.round((frame.x - buffer.x) * scale),
+            Math.round((frame.y - buffer.y) * scale),
+            Math.round(frame.width * scale),
+            Math.round(frame.height * scale),
+            scale,
+            null, 0, 0, 1,
+            stream);
+        stream.close(null);
+        return path;
     }
 
     // keep-above (TOP layer beats fullscreen-in-NORMAL) plus positioning,
     // neither of which a wayland client can do for itself under mutter
-    PlaceAbove(titleToken, x, y) {
+    _placeAbove(titleToken, x, y) {
         const win = global.get_window_actors()
             .map(actor => actor.get_meta_window())
             .find(w => w && !this._placed.has(w) && this._matches(w, titleToken));
@@ -213,7 +271,7 @@ class CapscrIndicator extends PanelMenu.Button {
         for (const [action, label] of actions) {
             this.menu.addAction(label, () => this._launch(appInfo, action));
         }
-        this._executable = appInfo.get_executable();
+        this._executable = capscrExecutable(appInfo);
         this._cancellable = new Gio.Cancellable();
         this._tasks = new PopupMenu.PopupSubMenuMenuItem('Tasks');
         this._tasks.visible = false;
@@ -267,11 +325,11 @@ class CapscrIndicator extends PanelMenu.Button {
 
 export default class CapscrExtension extends Extension {
     enable() {
-        this._service = new CapscrService();
+        const appInfo = Gio.DesktopAppInfo.new('capscr.desktop');
+        this._service = new CapscrService(appInfo && capscrExecutable(appInfo));
         this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE, this._service);
         this._dbus.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/Capscr');
 
-        const appInfo = Gio.DesktopAppInfo.new('capscr.desktop');
         if (appInfo) {
             this._indicator = new CapscrIndicator(appInfo);
             Main.panel.addToStatusArea('capscr', this._indicator);

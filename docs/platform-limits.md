@@ -48,7 +48,9 @@ The bundled companion extension (`linux/gnome-extension`, installable from
 Settings → general on a GNOME session) solves this. It runs inside the shell,
 where it can read the window list, stacking order and window contents, and passes
 capscr the same window rects and per-window pixels KWin's ScreenShot2 provides.
-With it active, window mode uses capscr's own overlay.
+With it active, window mode uses capscr's own overlay. It answers only the
+program that `capscr.desktop` starts, so other apps in the session can't use it
+to read windows. A build started from elsewhere is refused.
 
 Fixed without the extension when Mutter offers a supported
 window-enumeration or window-capture API to unsandboxed clients.

@@ -81,10 +81,21 @@ fn load_restore_token() -> Option<String> {
 
 fn store_restore_token(token: &str) {
     if let Some(path) = token_path() {
-        if let Err(e) = std::fs::write(&path, token) {
+        if let Err(e) = write_private(&path, token) {
             tracing::warn!("couldn't persist the screencast restore token: {e:#}");
         }
     }
+}
+
+// the token stands in for the source picker, so other accounts must not read it.
+// a temp file starts out readable by its owner only and takes the place of one an
+// older version left open to all
+fn write_private(path: &std::path::Path, contents: &str) -> Result<()> {
+    let dir = path.parent().ok_or_else(|| anyhow!("no config directory"))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, contents.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
 }
 
 // open a monitor screencast session. shows the desktop's source picker on
@@ -193,4 +204,20 @@ pub fn open_monitor_session(embed_cursor: bool) -> Result<ScreenCastSession> {
         stream,
         pipewire_fd: pipewire_fd.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_restore_token_replaces_an_open_file_with_a_private_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::write_private(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }

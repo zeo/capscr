@@ -74,6 +74,9 @@ struct HostState {
     /// instant after which fetch is refused for the current hook call. set by
     /// call_hook before each invocation; None outside a hook (fetch denied)
     fetch_deadline: Option<std::time::Instant>,
+    /// instant the current hook's time slice runs out, moved on by the time its
+    /// fetches take
+    slice_end: std::time::Instant,
     /// true while the upload hook runs, so fetch_post may carry the whole file
     uploading: bool,
     /// flat key→string config read from <plugin_dir>/config.toml at load time,
@@ -140,11 +143,10 @@ const HOST_ERR_FAILED: i32 = -3; // the host-side operation itself failed
 /// wall-clock cap on a single plugin fetch. epoch interruption does not fire
 /// inside a blocking host call, so this is what actually bounds one call
 const FETCH_TIMEOUT_SECS: u64 = 10;
-/// aggregate wall-clock budget for *all* fetches within a single hook call. the
-/// fetch import refreshes the epoch deadline after each blocking call (so a
-/// legitimate slow fetch isn't trapped on resume), which removes the per-hook
-/// epoch backstop — this budget is what re-bounds a fetch loop so a plugin can't
-/// hold the dispatch thread (and the plugin-manager lock) indefinitely
+/// aggregate wall-clock budget for *all* fetches within a single hook call. time
+/// spent in a fetch doesn't count against the hook's time slice (so a legitimate
+/// slow fetch isn't trapped on resume); this budget bounds it instead, so a plugin
+/// can't hold the dispatch thread (and the plugin-manager lock) indefinitely
 const FETCH_HOOK_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 /// hard cap on a fetched response body so a plugin can't exhaust host memory
 const FETCH_MAX_BYTES: usize = 1 << 20;
@@ -180,11 +182,57 @@ pub struct WasmHost {
 /// hardware). `time_slice_ms` sets the epoch deadline, not this
 const DEFAULT_HOOK_FUEL: u64 = 5_000_000;
 
+const EPOCH_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+
 // the epoch bumper ticks every 10ms; 500ms when the manifest says nothing
 fn deadline_ticks(runtime: &RuntimeSpec) -> u64 {
     runtime
         .time_slice_ms
         .map_or(50, |ms| (ms.min(MAX_PLUGIN_TIME_SLICE_MS) / 10).max(1))
+}
+
+/// give the hook about to run its whole time slice and `fetch_budget` for its fetches
+fn start_hook_clock(store: &mut Store<HostState>, fetch_budget: std::time::Duration) {
+    let now = std::time::Instant::now();
+    let ticks = store.data().deadline_ticks;
+    store.set_epoch_deadline(ticks);
+    let state = store.data_mut();
+    state.slice_end = now + EPOCH_TICK * ticks as u32;
+    state.fetch_deadline = Some(now + fetch_budget);
+}
+
+/// a request made for a running hook, within what is left of its fetch budget. the
+/// hook then resumes with the rest of its time slice, not a new one, or a loop of
+/// quick fetches could keep it running for minutes
+fn hook_request(
+    caller: &mut Caller<'_, HostState>,
+    method: HttpMethod,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+    call_timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let slice = caller.data().slice_end.saturating_duration_since(started);
+    let budget = caller
+        .data()
+        .fetch_deadline
+        .map(|deadline| deadline.saturating_duration_since(started))
+        .unwrap_or_default();
+    if slice.is_zero() || budget.is_zero() {
+        tracing::warn!(plugin = %caller.data().plugin_id, "fetch denied: per-hook time budget exhausted");
+        return None;
+    }
+    let reply = host_request(method, url, content_type, body, budget.min(call_timeout));
+    caller.data_mut().slice_end = std::time::Instant::now() + slice;
+    caller.as_context_mut().set_epoch_deadline(slice_ticks(slice));
+    reply
+        .inspect_err(|e| tracing::warn!(plugin = %caller.data().plugin_id, "fetch {url} failed: {e}"))
+        .ok()
+}
+
+fn slice_ticks(slice: std::time::Duration) -> u64 {
+    slice.as_nanos().div_ceil(EPOCH_TICK.as_nanos()) as u64
 }
 
 impl WasmHost {
@@ -236,6 +284,7 @@ impl WasmHost {
                 caps: Capabilities::from_manifest(&manifest.capabilities),
                 deadline_ticks,
                 fetch_deadline: None,
+                slice_end: std::time::Instant::now(),
                 uploading: false,
                 config,
                 mem_limiter: MemLimiter { cap: memory_cap },
@@ -369,38 +418,12 @@ impl WasmHost {
                         );
                         return 0;
                     }
-                    // enforce the aggregate per-hook fetch budget, and bound this
-                    // single call to whatever budget remains (capped at the
-                    // per-call timeout). without this a fetch loop could block the
-                    // dispatch thread indefinitely, since we refresh the epoch
-                    // deadline after each call below
-                    let remaining = caller
-                        .data()
-                        .fetch_deadline
-                        .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
-                        .unwrap_or_default();
-                    if remaining.is_zero() {
-                        tracing::warn!(
-                            plugin = %caller.data().plugin_id,
-                            "fetch denied: per-hook fetch time budget exhausted"
-                        );
+                    let timeout = std::time::Duration::from_secs(FETCH_TIMEOUT_SECS);
+                    let Some(body) =
+                        hook_request(&mut caller, HttpMethod::Get, &url, None, None, timeout)
+                    else {
                         return 0;
-                    }
-                    let timeout =
-                        remaining.min(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS));
-                    let body = match host_request(HttpMethod::Get, &url, None, None, timeout) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::warn!(plugin = %caller.data().plugin_id, "fetch {url} failed: {e}");
-                            return 0;
-                        }
                     };
-                    // the blocking GET may have spent seconds; epoch interruption
-                    // doesn't fire inside host calls, so refresh the budget here so
-                    // the plugin isn't trapped the instant it resumes to read the body
-                    let deadline = caller.data().deadline_ticks;
-                    caller.as_context_mut().set_epoch_deadline(deadline);
-
                     write_guest_response(&mut caller, &body)
                 },
             )
@@ -453,35 +476,16 @@ impl WasmHost {
                         tracing::warn!(plugin = %caller.data().plugin_id, "fetch_post body too large");
                         return 0;
                     }
-                    let remaining = caller
-                        .data()
-                        .fetch_deadline
-                        .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
-                        .unwrap_or_default();
-                    if remaining.is_zero() {
-                        tracing::warn!(
-                            plugin = %caller.data().plugin_id,
-                            "fetch_post denied: per-hook fetch time budget exhausted"
-                        );
-                        return 0;
-                    }
-                    let timeout = remaining.min(call_timeout);
-                    let resp = match host_request(
+                    let Some(resp) = hook_request(
+                        &mut caller,
                         HttpMethod::Post,
                         &url,
                         content_type.as_deref(),
                         Some(&req_body),
-                        timeout,
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::warn!(plugin = %caller.data().plugin_id, "fetch_post {url} failed: {e}");
-                            return 0;
-                        }
+                        call_timeout,
+                    ) else {
+                        return 0;
                     };
-                    let deadline = caller.data().deadline_ticks;
-                    caller.as_context_mut().set_epoch_deadline(deadline);
-
                     write_guest_response(&mut caller, &resp)
                 },
             )
@@ -620,10 +624,7 @@ impl WasmPlugin {
         // fuel or epoch ticks in a previous hook gets a fresh deadline
         let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(DEFAULT_HOOK_FUEL);
-        let deadline = store.data().deadline_ticks;
-        store.set_epoch_deadline(deadline);
-        // start the aggregate fetch budget for this hook invocation
-        store.data_mut().fetch_deadline = Some(std::time::Instant::now() + FETCH_HOOK_BUDGET);
+        start_hook_clock(&mut store, FETCH_HOOK_BUDGET);
 
         let bytes = payload.as_bytes();
         let len = bytes.len() as i32;
@@ -678,9 +679,7 @@ impl WasmPlugin {
 
         let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(DEFAULT_HOOK_FUEL);
-        let deadline = store.data().deadline_ticks;
-        store.set_epoch_deadline(deadline);
-        store.data_mut().fetch_deadline = Some(std::time::Instant::now() + FETCH_HOOK_BUDGET);
+        start_hook_clock(&mut store, FETCH_HOOK_BUDGET);
 
         let ptr = alloc
             .call(&mut *store, len)
@@ -771,9 +770,7 @@ impl WasmPlugin {
             .map_err(|_| anyhow!("plugin '{}' store poisoned", self.id))?;
         let _executing = self.epochs.enter()?;
         let _ = store.set_fuel(UPLOAD_HOOK_FUEL);
-        let deadline = store.data().deadline_ticks;
-        store.set_epoch_deadline(deadline);
-        store.data_mut().fetch_deadline = Some(std::time::Instant::now() + UPLOAD_HOOK_BUDGET);
+        start_hook_clock(&mut store, UPLOAD_HOOK_BUDGET);
 
         let ptr = alloc
             .call(&mut *store, len)
@@ -1403,6 +1400,34 @@ mod tests {
         let mem = plugin.memory.data(&*guard);
         let code = i32::from_le_bytes([mem[0], mem[1], mem[2], mem[3]]);
         assert_eq!(code, HOST_ERR_DENIED);
+    }
+
+    #[test]
+    fn a_hook_resumes_after_a_fetch_with_the_rest_of_its_slice() {
+        use std::time::Duration;
+        assert_eq!(slice_ticks(Duration::from_millis(500)), 50);
+        assert_eq!(slice_ticks(Duration::from_micros(10_001)), 2);
+        assert_eq!(slice_ticks(Duration::from_nanos(1)), 1);
+
+        // a name under .invalid never resolves, so this spends time only in the host
+        const FETCH_WAT: &str = r#"
+            (module
+              (import "capscr" "fetch" (func $fetch (param i32 i32) (result i64)))
+              (memory (export "memory") 1)
+              (func (export "capscr_alloc") (param i32) (result i32) (i32.const 1024))
+              (func (export "capscr_on_capture_saved") (param $ptr i32) (param $len i32)
+                (drop (call $fetch (local.get $ptr) (local.get $len)))))
+        "#;
+        let caps = caps_map(&[("fetch", &["https://capscr.invalid/*"])]);
+        let (_dir, plugin) = load_plugin(FETCH_WAT, caps);
+        let started = std::time::Instant::now();
+        plugin
+            .call_hook("on_capture_saved", "https://capscr.invalid/x")
+            .expect("a failed fetch is not a trap");
+        let slice = EPOCH_TICK * 50;
+        let end = plugin.store.lock().unwrap().data().slice_end;
+        assert!(end >= started + slice);
+        assert!(end <= std::time::Instant::now() + slice);
     }
 
     #[test]

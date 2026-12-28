@@ -401,7 +401,7 @@ fn register_commands(app: ceri::App) -> ceri::App {
         )
         .blocking_json_command(
             "is_hdr_capture",
-            command!(|path: String| commands::is_hdr_capture(path)),
+            command!(|path: String| commands::is_hdr_capture(path, app_state())),
         )
         .blocking_json_command(
             "set_config",

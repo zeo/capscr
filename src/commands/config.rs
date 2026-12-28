@@ -57,9 +57,15 @@ pub(crate) fn bind_backend_secret_references(
 
 /// cheap-ish probe: reads PNG chunks until the `cICP` chunk or `IDAT`. The
 /// editor calls this on load to know whether to warn the user that edits
-/// will flatten HDR to SDR. Returns false on any read error.
-pub fn is_hdr_capture(path: String) -> bool {
-    let path = std::path::PathBuf::from(path);
+/// will flatten HDR to SDR. Returns false on any read error, and for files the
+/// editor can't open.
+pub fn is_hdr_capture(path: String, state: &AppState) -> bool {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if !is_path_allowed(&path, &state.config.lock().unwrap()) {
+        return false;
+    }
     crate::capture::read_cicp(&path)
         .map(|info| info.is_hdr())
         .unwrap_or(false)

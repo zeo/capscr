@@ -369,7 +369,8 @@ pub fn keep_own_windows_above(title: &str) -> Result<usize> {
 // script; the property dies with the window.
 pub struct CaptureExclusionGuard {
     script_path: std::path::PathBuf,
-    file: std::path::PathBuf,
+    // removed on drop
+    _file: tempfile::TempPath,
 }
 
 const EXCLUSION_PLUGIN: &str = "capscr-capture-exclusion";
@@ -397,8 +398,18 @@ pub fn configure_own_window(
     let script = format!(
         "function apply(w) {{\n    if (w.pid == {pid} && w.caption.includes({marker:?})) {{\n{exclude_line}{place_lines}    }}\n}}\nworkspace.windowList().forEach(apply);\nworkspace.windowAdded.connect(apply);\n"
     );
-    let file = std::env::temp_dir().join(format!("capscr_kwin_{pid}.js"));
-    std::fs::write(&file, script)?;
+    // kwin runs whatever this file holds, so nobody else may get to it first: a new
+    // file only this user can write, under a name that can't be guessed
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let mut file = tempfile::Builder::new()
+        .prefix("capscr-kwin-")
+        .suffix(".js")
+        .tempfile_in(dir)?;
+    std::io::Write::write_all(&mut file, script.as_bytes())?;
+    let file = file.into_temp_path();
 
     let conn = zbus::blocking::Connection::session()?;
     // a stale copy from a crashed run would make loadScript return -1
@@ -418,23 +429,19 @@ pub fn configure_own_window(
     )?;
     let id: i32 = reply.body().deserialize()?;
     if id < 0 {
-        let _ = std::fs::remove_file(&file);
         return Err(anyhow!("kwin refused the window helper script"));
     }
     let script_path = format!("/Scripting/Script{id}");
-    if let Err(e) = conn.call_method(
+    conn.call_method(
         Some("org.kde.KWin"),
         script_path.as_str(),
         Some("org.kde.kwin.Script"),
         "run",
         &(),
-    ) {
-        let _ = std::fs::remove_file(&file);
-        return Err(e.into());
-    }
+    )?;
     Ok(CaptureExclusionGuard {
         script_path: script_path.into(),
-        file,
+        _file: file,
     })
 }
 
@@ -456,7 +463,6 @@ impl Drop for CaptureExclusionGuard {
                 &(EXCLUSION_PLUGIN,),
             );
         }
-        let _ = std::fs::remove_file(&self.file);
     }
 }
 

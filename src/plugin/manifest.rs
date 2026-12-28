@@ -243,6 +243,14 @@ fn validate_fetch_pattern(pattern: &str) -> Result<()> {
         .strip_prefix("https://")
         .ok_or_else(|| anyhow!("fetch pattern '{pattern}' must start with https://"))?;
     let host = host_and_path.split('/').next().unwrap_or("");
+    // the capability is shown to the user as written, so what stands before the path
+    // has to be the host a request reaches: https://api.example.com@evil.com/* isn't
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'))
+        || port.parse::<u16>().is_err()
+    {
+        bail!("fetch pattern '{pattern}' must have a plain host name before the path");
+    }
     if host.is_empty() || host.starts_with('*') || !host.contains('.') {
         bail!(
             "fetch pattern '{pattern}' must name a concrete host, e.g. https://api.example.com/*"
@@ -399,6 +407,14 @@ default = "large"
         assert!(validate_fetch_pattern("https://localhost/*").is_err());
         // wildcard glued to the host label matches api.example.com.evil.com
         assert!(validate_fetch_pattern("https://api.example.com*").is_err());
+        // text before the path that isn't the host the request goes to
+        assert!(validate_fetch_pattern("https://api.example.com@evil.com/*").is_err());
+        assert!(validate_fetch_pattern("https://api.example.com:443@evil.com/*").is_err());
+        assert!(validate_fetch_pattern("https://api.example.com\\@evil.com/*").is_err());
+        assert!(validate_fetch_pattern("https://api.example.com?x@evil.com/*").is_err());
+        assert!(validate_fetch_pattern("https://api.example.com#.evil.com/*").is_err());
+        assert!(validate_fetch_pattern("https://api.ex\u{430}mple.com/*").is_err());
+        assert!(validate_fetch_pattern("https://api.example.com:8443/*").is_ok());
         // but a path-prefix wildcard keeps the host bounded and is fine
         assert!(validate_fetch_pattern("https://api.example.com/v1*").is_ok());
     }
