@@ -1667,6 +1667,12 @@ kbd {
   cursor: text;
 }
 
+.editor-live {
+  position: absolute;
+  pointer-events: none;
+  background: var(--ink-1);
+}
+
 .editor-loading {
   position: absolute;
   inset: 0;

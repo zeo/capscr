@@ -701,12 +701,7 @@ fn run_capture_pipeline_inner(
             "annotate-{}.png",
             uuid::Uuid::new_v4().as_simple()
         ));
-        crate::clipboard::save_image(
-            &image,
-            &path,
-            crate::config::ImageFormat::Png,
-            config.output.quality,
-        )?;
+        crate::clipboard::stage_png(&image, &path)?;
         drop(image);
         open_editor_window(app, &path.to_string_lossy());
         Sound::Screenshot.play_if_enabled(config.post_capture.play_sound);

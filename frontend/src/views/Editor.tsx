@@ -35,12 +35,15 @@ import {
   handlesOf,
   clipBox,
   hitTestTop,
+  inkOf,
   markerWidth,
   moveOp,
   resizeOp,
   restyleOp,
   styleOf,
+  tileAround,
   TEXT_LINE_HEIGHT,
+  type Box,
   type Handle,
   type Op,
   type Point,
@@ -158,6 +161,7 @@ const replaceAt = (list: Op[], index: number, op: Op) => list.map((o, i) => (i =
 
 export function Editor() {
   let canvasRef!: HTMLCanvasElement;
+  let liveRef!: HTMLCanvasElement;
   let wrapRef!: HTMLDivElement;
   const measureCtx = blankCanvas(1, 1).getContext("2d")!;
   const prefs = readPrefs();
@@ -184,6 +188,12 @@ export function Editor() {
   const [status, setStatus] = createSignal<{ tone: string; msg: string } | null>(null);
   const [isHdrSource, setIsHdrSource] = createSignal(false);
   const [hdrSidecarPath, setHdrSidecarPath] = createSignal<string | null>(null);
+  // where the live canvas lies over the image, in css pixels
+  const [liveBox, setLiveBox] = createSignal<Box | null>(null);
+
+  // what the full canvas shows, so a shape added on top is drawn without starting over
+  let painted: hist.Snapshot<Base> | null = null;
+  let shown = { w: 0, h: 0, dx: 0, dy: 0 };
 
   let drag: Drag | null = null;
   let loadGeneration = 0;
@@ -253,6 +263,9 @@ export function Editor() {
         }
       }
     }
+    painted = null;
+    draw = () => {};
+    setLiveBox(null);
     setLiveOps(null);
     setSelected(null);
     setDraft(null);
@@ -387,30 +400,35 @@ export function Editor() {
   // repaint at most once per frame; pointer moves can fire several times
   // between frames and a pixelate pass over a 4k region is not free
   let frame = 0;
+  let draw = () => {};
   createEffect(() => {
     const snap = snapshot();
     if (!snap) return;
     const editing = textEdit()?.index ?? null;
     const selection = editing === null ? selectedOp() : null;
+    const list = ops().filter((_, i) => i !== editing);
+    // the selected shape and those above it stay off the full canvas, which a drag then
+    // leaves alone
+    const still = selection ? list.indexOf(selection) : list.length;
+    // zoom is css-only for the bitmap; only what lies over it has to be placed again
+    const placed = selection || draft();
+    if (placed) wrapSize();
     const scene = {
       base: snap.base,
-      ops: ops().filter((_, i) => i !== editing),
+      still: list.slice(0, still),
+      live: list.slice(still),
       draft: draft(),
       selection,
-      size: size(),
-      // Zoom is CSS-only for the bitmap; only selection handles use this scale.
-      scale: selection ? scale() : 1,
+      scale: placed ? scale() : 1,
     };
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => {
-      resizeEditorCanvas(canvasRef, scene.size.w, scene.size.h);
+    draw = () => {
       const ctx = canvasRef.getContext("2d");
       if (!ctx) return;
-      paint(ctx, scene.base, scene.ops);
-      if (scene.draft?.kind === "crop") drawCropDraft(ctx, scene.draft);
-      else if (scene.draft) renderOp(ctx, scene.draft);
-      if (scene.selection) drawSelection(ctx, scene.selection, scene.scale);
-    });
+      paintStill(ctx, scene.base, scene.still);
+      paintLive(ctx, scene.live, scene.draft, scene.selection, scene.scale);
+    };
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
   });
   onCleanup(() => {
     loadGeneration++;
@@ -673,6 +691,87 @@ export function Editor() {
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     ctx.drawImage(base, 0, 0);
     for (const op of list) renderOp(ctx, op);
+  }
+
+  function paintStill(ctx: CanvasRenderingContext2D, base: Base, list: Op[]) {
+    const kept = painted;
+    painted = null;
+    if (kept?.base === base && kept.ops.every((op, i) => op === list[i])) {
+      for (const op of list.slice(kept.ops.length)) renderOp(ctx, op);
+    } else {
+      const { w, h } = baseSize(base);
+      resizeEditorCanvas(canvasRef, w, h);
+      paint(ctx, base, list);
+    }
+    painted = { base, ops: list };
+  }
+
+  // the engine moves a canvas's edges onto whole device pixels: the size it then has, and
+  // how far its corner went in css pixels
+  function shownOn() {
+    const dpr = window.devicePixelRatio;
+    const rect = canvasRef.getBoundingClientRect();
+    const whole = (at: number) => Math.sign(at) * Math.round(Math.abs(at) * dpr);
+    const left = whole(rect.left);
+    const top = whole(rect.top);
+    return {
+      w: whole(rect.right) - left,
+      h: whole(rect.bottom) - top,
+      dx: left / dpr - rect.left,
+      dy: top / dpr - rect.top,
+    };
+  }
+
+  // a scroll by part of a device pixel can round the two canvases apart
+  function onScroll() {
+    if (!liveBox()) return;
+    const now = shownOn();
+    if (now.w === shown.w && now.h === shown.h && now.dx === shown.dx && now.dy === shown.dy) return;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
+  }
+
+  // shapes in motion go on a small canvas over a copy of the pixels beneath them, so a
+  // pointer move costs their size and not the capture's
+  function paintLive(still: CanvasRenderingContext2D, list: Op[], d: Draft | null, selection: Op | null, s: number) {
+    const { width, height } = still.canvas;
+    const boxes = list.map((op) => inkOf(op, measureText));
+    if (d?.kind === "crop") boxes.push({ x: 0, y: 0, w: width, h: height });
+    else if (d) boxes.push(inkOf(d, measureText));
+    if (selection) {
+      const pad = HANDLE_SIZE / s + 8;
+      const b = bboxOf(selection, measureText);
+      boxes.push({ x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2 });
+    }
+    shown = shownOn();
+    const tile = tileAround(boxes, width, height, shown.w, shown.h);
+    if (!tile) {
+      setLiveBox(null);
+      if (liveRef.width) liveRef.width = 0;
+      return;
+    }
+    const { image, screen } = tile;
+    const dpr = window.devicePixelRatio;
+    setLiveBox({
+      x: screen.x / dpr + shown.dx,
+      y: screen.y / dpr + shown.dy,
+      w: screen.w / dpr,
+      h: screen.h / dpr,
+    });
+    const ctx = liveRef.getContext("2d");
+    if (!ctx) return;
+    resizeEditorCanvas(liveRef, image.w, image.h);
+    // the selection outline's dashes end as the shapes below left them
+    ctx.lineCap = still.lineCap;
+    const beneath = still.getImageData(image.x, image.y, image.w, image.h);
+    ctx.putImageData(beneath, 0, 0);
+    // frees the copy now, a collection would come many frames later
+    beneath.data.buffer.transfer(0);
+    const placed = (op: Op) => moveOp(op, -image.x, -image.y);
+    for (const op of list) renderOp(ctx, placed(op));
+    if (d?.kind === "crop") drawCropDraft(ctx, d);
+    else if (d) renderOp(ctx, placed(d));
+    if (selection) drawSelection(ctx, placed(selection), s);
   }
 
   // Read-only composite, without selection chrome or drafts. An unannotated
@@ -1618,7 +1717,7 @@ export function Editor() {
         </div>
       </Show>
 
-      <div class="editor-canvas-wrap" ref={wrapRef} onWheel={onWheelZoom}>
+      <div class="editor-canvas-wrap" ref={wrapRef} onWheel={onWheelZoom} onScroll={onScroll}>
         <div class="editor-canvas-scroll" hidden={!loaded()}>
           <canvas
             ref={canvasRef}
@@ -1636,6 +1735,18 @@ export function Editor() {
             onPointerCancel={onPointerCancel}
             onLostPointerCapture={onPointerCancel}
             onDblClick={onDoubleClick}
+          />
+          <canvas
+            ref={liveRef}
+            class="editor-live"
+            hidden={!liveBox()}
+            style={{
+              left: `${liveBox()?.x ?? 0}px`,
+              top: `${liveBox()?.y ?? 0}px`,
+              width: `${liveBox()?.w ?? 0}px`,
+              height: `${liveBox()?.h ?? 0}px`,
+              "image-rendering": scale() >= 1 ? "pixelated" : "auto",
+            }}
           />
           <Show when={textEdit()}>
             {(edit) => (

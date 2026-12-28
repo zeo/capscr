@@ -7,9 +7,11 @@ import {
   handlesOf,
   hitTest,
   hitTestTop,
+  inkOf,
   moveOp,
   resizeOp,
   restyleOp,
+  tileAround,
   type MeasureText,
   type Op,
   type PenOp,
@@ -149,5 +151,60 @@ describe("clipBox", () => {
 
   it("comes back empty for a box outside the image", () => {
     expect(clipBox({ x: -50, y: 0, w: 20, h: 20 }, 300, 200).w).toBeLessThanOrEqual(0);
+  });
+});
+
+describe("inkOf", () => {
+  it("holds the wings of a thick arrow head, which reach past the hit box", () => {
+    const thick: Op = { ...arrow, width: 20 };
+    const wing = 30;
+    expect(bboxOf(thick, measure).y).toBeGreaterThan(-wing);
+    const ink = inkOf(thick, measure);
+    expect(ink.y).toBeLessThanOrEqual(-wing);
+    expect(ink.y + ink.h).toBeGreaterThanOrEqual(wing);
+  });
+
+  it("holds the whole head of an arrow shorter than it", () => {
+    const short: Op = { ...arrow, to: { x: 4, y: 0 }, width: 20 };
+    expect(inkOf(short, measure).x).toBeLessThanOrEqual(4 - 60);
+  });
+});
+
+describe("tileAround", () => {
+  const box = (x: number, y: number, w: number, h: number) => ({ x, y, w, h });
+
+  it("holds every box and stays inside the image", () => {
+    const boxes = [box(70, -5, 10, 10), box(130.5, 60, 4, 5)];
+    expect(tileAround(boxes, 1000, 1000, 1000, 1000)?.image).toEqual(box(70, 0, 65, 65));
+    expect(tileAround(boxes, 100, 50, 100, 50)?.image).toEqual(box(70, 0, 30, 50));
+  });
+
+  it("widens to edges that are whole on screen and in the mipmap drawn there", () => {
+    const { image, screen } = tileAround([box(701, 333, 200, 90)], 3840, 2160, 1356, 763)!;
+    for (const [at, size, on, shown, blocks] of [
+      [image.x, image.w, screen.x, 1356, 1920],
+      [image.y, image.h, screen.y, 763, 1080],
+    ]) {
+      for (const edge of [at, at + size]) {
+        const shownAt = ((edge / 2) * shown) / blocks;
+        expect(edge % 2).toBe(0);
+        expect(Math.abs(shownAt - Math.round(shownAt))).toBeLessThan(1 / 32);
+      }
+      expect(on).toBe(Math.round(((at / 2) * shown) / blocks));
+    }
+    expect(image.x).toBeLessThanOrEqual(701);
+    expect(image.x + image.w).toBeGreaterThanOrEqual(901);
+  });
+
+  it("leaves out the odd last column a half size image never shows", () => {
+    expect(tileAround([box(0, 0, 999, 999)], 999, 999, 499, 499)).toEqual({
+      image: box(0, 0, 998, 998),
+      screen: box(0, 0, 499, 499),
+    });
+  });
+
+  it("is empty for boxes outside the image and before the image has a size on screen", () => {
+    expect(tileAround([box(300, 0, 10, 10)], 100, 100, 100, 100)).toBeNull();
+    expect(tileAround([box(0, 0, 10, 10)], 100, 100, 0, 0)).toBeNull();
   });
 });

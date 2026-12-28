@@ -392,6 +392,19 @@ pub(crate) fn save_staged_image(
     Ok(())
 }
 
+// for a png the editor reads once and saving replaces, where time to write and decode
+// matters and size doesn't
+pub(crate) fn stage_png(image: &RgbaImage, path: &Path) -> Result<()> {
+    prepare_image_save(image, path)?;
+    write_png_with(
+        std::fs::File::create(path)?,
+        image,
+        png::DeflateCompression::FdeflateUltraFast,
+        png::Filter::Up,
+    )?;
+    Ok(())
+}
+
 // image's default png preset only run-length encodes zeros, so repeated text and
 // textures cost the same every time; a low deflate level also matches earlier bytes
 pub(crate) fn write_png(

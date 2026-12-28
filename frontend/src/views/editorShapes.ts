@@ -184,6 +184,65 @@ export function bboxOf(op: Op, measure: MeasureText): Box {
   }
 }
 
+// everything a shape can paint: arrow heads, stroke corners and text shadows reach past its box
+export function inkOf(op: Op, measure: MeasureText): Box {
+  const b = bboxOf(op, measure);
+  let pad = 0;
+  if (op.kind === "text") pad = op.fontSize;
+  else if (op.kind === "step") pad = op.radius;
+  else if (op.kind !== "blur") pad = Math.max(10, op.width * 3);
+  return { x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2 };
+}
+
+export interface Tile {
+  // in the image's pixels
+  image: Box;
+  // in device pixels from the image's corner on screen
+  screen: Box;
+}
+
+// the blocks from..to, widened until both ends fall on whole device pixels
+function wholePixels(from: number, to: number, blocks: number, size: number): [number, number] {
+  const ratio = size / blocks;
+  const falls = (at: number) => Math.abs(at * ratio - Math.round(at * ratio)) < 1 / 32;
+  let first = Math.max(0, Math.floor(from));
+  let last = Math.min(blocks, Math.ceil(to));
+  if (first >= last) return [0, 0];
+  while (!falls(first)) first--;
+  while (!falls(last)) last++;
+  return [first, last];
+}
+
+// the part of a w x h image to copy so that it holds every box and, laid over the image
+// shown at shownW x shownH device pixels, leaves the pixels around them as they were.
+// canvases are placed on whole device pixels, and one shown at half size or less is drawn
+// from a mipmap, so the edges must be whole pixels there too
+export function tileAround(boxes: Box[], w: number, h: number, shownW: number, shownH: number): Tile | null {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const b of boxes) {
+    left = Math.min(left, b.x);
+    top = Math.min(top, b.y);
+    right = Math.max(right, b.x + b.w);
+    bottom = Math.max(bottom, b.y + b.h);
+  }
+  const block = 2 ** Math.max(0, Math.floor(Math.log2(Math.min(w / shownW, h / shownH))));
+  const columns = Math.floor(w / block);
+  const rows = Math.floor(h / block);
+  const [x0, x1] = wholePixels(left / block, right / block, columns, shownW);
+  const [y0, y1] = wholePixels(top / block, bottom / block, rows, shownH);
+  if (x0 === x1 || y0 === y1) return null;
+  const spanned = (from: number, to: number, ratio: number) => {
+    const at = Math.round(from * ratio);
+    return [at, Math.round(to * ratio) - at];
+  };
+  const [x, width] = spanned(x0, x1, shownW / columns);
+  const [y, height] = spanned(y0, y1, shownH / rows);
+  return {
+    image: { x: x0 * block, y: y0 * block, w: (x1 - x0) * block, h: (y1 - y0) * block },
+    screen: { x, y, w: width, h: height },
+  };
+}
+
 export function hitTest(op: Op, p: Point, measure: MeasureText): boolean {
   switch (op.kind) {
     case "arrow":
