@@ -1667,10 +1667,14 @@ kbd {
   cursor: text;
 }
 
-.editor-live {
+.editor-live,
+.editor-shade {
   position: absolute;
   pointer-events: none;
-  background: var(--ink-1);
+}
+
+.editor-shade {
+  background: rgba(0, 0, 0, 0.55);
 }
 
 .editor-loading {

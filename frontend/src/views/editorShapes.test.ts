@@ -3,6 +3,7 @@ import {
   bboxOf,
   extendPenDraft,
   clipBox,
+  frameAround,
   handleAt,
   handlesOf,
   hitTest,
@@ -11,6 +12,7 @@ import {
   moveOp,
   resizeOp,
   restyleOp,
+  sidesOf,
   tileAround,
   type MeasureText,
   type Op,
@@ -200,11 +202,72 @@ describe("tileAround", () => {
     expect(tileAround([box(0, 0, 999, 999)], 999, 999, 499, 499)).toEqual({
       image: box(0, 0, 998, 998),
       screen: box(0, 0, 499, 499),
+      block: 2,
     });
   });
 
   it("is empty for boxes outside the image and before the image has a size on screen", () => {
     expect(tileAround([box(300, 0, 10, 10)], 100, 100, 100, 100)).toBeNull();
     expect(tileAround([box(0, 0, 10, 10)], 100, 100, 0, 0)).toBeNull();
+  });
+});
+
+// how many of the boxes cover each pixel of a w x h image
+const coverage = (boxes: { x: number; y: number; w: number; h: number }[], w: number, h: number) => {
+  const counts = new Uint8Array(w * h);
+  for (const box of boxes) {
+    for (let y = box.y; y < box.y + box.h; y++) {
+      for (let x = box.x; x < box.x + box.w; x++) counts[y * w + x]++;
+    }
+  }
+  return counts;
+};
+
+describe("frameAround", () => {
+  const cases = [
+    { name: "a large crop", box: { x: 500.5, y: 300.25, w: 2200, h: 1400 }, tiles: 4 },
+    { name: "one that leaves the image", box: { x: 2000, y: -200, w: 3000, h: 1500 }, tiles: 2 },
+    { name: "one too thin for a gap in the middle", box: { x: 500, y: 300, w: 2200, h: 90 }, tiles: 1 },
+    { name: "a crop just begun", box: { x: 700, y: 400, w: 0, h: 0 }, tiles: 1 },
+  ];
+
+  it.each(cases)("shades all but the inside of $name, once", ({ box, tiles }) => {
+    for (const [shownW, shownH] of [[3840, 2160], [1356, 763], [960, 540]]) {
+      const frame = frameAround(box, 3840, 2160, shownW, shownH);
+      expect(frame.tiles).toHaveLength(tiles);
+      const counts = coverage([...frame.tiles.map(({ screen }) => screen), ...frame.around], shownW, shownH);
+      const ratio = shownW / 3840;
+      for (let y = 0; y < shownH; y++) {
+        for (let x = 0; x < shownW; x++) {
+          const [at, down] = [(x + 0.5) / ratio, (y + 0.5) / ratio];
+          const near = 16;
+          const inside =
+            at > box.x + near && at < box.x + box.w - near && down > box.y + near && down < box.y + box.h - near;
+          const count = counts[y * shownW + x];
+          if (count > 1 || (count === 0 && !inside)) throw new Error(`${count} at ${x},${y} of ${shownW}`);
+        }
+      }
+    }
+  });
+
+  it("shades the whole image for a crop outside it", () => {
+    expect(frameAround({ x: 500, y: 0, w: 20, h: 20 }, 100, 100, 50, 50)).toEqual({
+      tiles: [],
+      around: [{ x: 0, y: 0, w: 50, h: 50 }],
+    });
+  });
+});
+
+describe("sidesOf", () => {
+  it("covers a box's sides without overlap and leaves out its middle", () => {
+    const counts = coverage(sidesOf({ x: 20.5, y: 30, w: 100, h: 60.25 }, 8), 200, 200);
+    expect(Math.max(...counts)).toBe(1);
+    const at = (x: number, y: number) => counts[y * 200 + x];
+    expect([at(12, 22), at(12, 60), at(128, 98), at(70, 22), at(28, 60)]).toEqual([1, 1, 1, 1, 1]);
+    expect([at(70, 60), at(11, 60), at(70, 100)]).toEqual([0, 0, 0]);
+  });
+
+  it("is one box when there is no middle", () => {
+    expect(sidesOf({ x: 20, y: 30, w: 100, h: 10 }, 8)).toEqual([{ x: 12, y: 22, w: 116, h: 26 }]);
   });
 });

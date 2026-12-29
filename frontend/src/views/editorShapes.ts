@@ -194,11 +194,16 @@ export function inkOf(op: Op, measure: MeasureText): Box {
   return { x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2 };
 }
 
+// room for a crop's outline and its shadow, in the image's pixels
+const FRAME_PAD = 16;
+
 export interface Tile {
   // in the image's pixels
   image: Box;
   // in device pixels from the image's corner on screen
   screen: Box;
+  // how many image pixels each pixel the screen draws from stands for, along a side
+  block: number;
 }
 
 // the blocks from..to, widened until both ends fall on whole device pixels
@@ -240,7 +245,51 @@ export function tileAround(boxes: Box[], w: number, h: number, shownW: number, s
   return {
     image: { x: x0 * block, y: y0 * block, w: (x1 - x0) * block, h: (y1 - y0) * block },
     screen: { x, y, w: width, h: height },
+    block,
   };
+}
+
+const outset = (b: Box, by: number): Box => ({ x: b.x - by, y: b.y - by, w: b.w + by * 2, h: b.h + by * 2 });
+
+const holds = (a: Box, b: Box) => a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h;
+
+// outer without the box inside it: the parts above, below, left and right
+const framePieces = (outer: Box, inner: Box): Box[] => {
+  const below = inner.y + inner.h;
+  const right = inner.x + inner.w;
+  return [
+    { ...outer, h: inner.y - outer.y },
+    { ...outer, y: below, h: outer.y + outer.h - below },
+    { x: outer.x, y: inner.y, w: inner.x - outer.x, h: inner.h },
+    { x: right, y: inner.y, w: outer.x + outer.w - right, h: inner.h },
+  ];
+};
+
+// whole pixels that hold a box's four sides, reaching pad past them
+export function sidesOf(box: Box, pad: number): Box[] {
+  const whole = ({ x, y, w, h }: Box) => {
+    const [left, top] = [Math.floor(x), Math.floor(y)];
+    return { x: left, y: top, w: Math.ceil(x + w) - left, h: Math.ceil(y + h) - top };
+  };
+  const outer = whole(outset(box, pad));
+  const inner = whole(outset(box, -pad - 1));
+  return inner.w > 0 && inner.h > 0 ? framePieces(outer, inner) : [outer];
+}
+
+// the tiles that hold a box's sides, and the rest of the image around them in device pixels
+export function frameAround(box: Box, w: number, h: number, shownW: number, shownH: number) {
+  const image = { x: 0, y: 0, w: shownW, h: shownH };
+  const outer = tileAround([outset(box, FRAME_PAD)], w, h, shownW, shownH);
+  if (!outer) return { tiles: [], around: [image] };
+  const around = framePieces(image, outer.screen).filter(({ w, h }) => w > 0 && h > 0);
+  const free = outset(box, -FRAME_PAD);
+  const inner = tileAround([outset(box, -FRAME_PAD * 4)], w, h, shownW, shownH);
+  if (!inner || !holds(free, inner.image)) return { tiles: [outer], around };
+  const screens = framePieces(outer.screen, inner.screen);
+  const tiles = framePieces(outer.image, inner.image)
+    .map((image, i) => ({ image, screen: screens[i], block: outer.block }))
+    .filter(({ screen }) => screen.w > 0 && screen.h > 0);
+  return { tiles, around };
 }
 
 export function hitTest(op: Op, p: Point, measure: MeasureText): boolean {

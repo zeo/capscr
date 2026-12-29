@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import { appWindow as win, fileSrc, invoke, listen } from "../host";
 import { api } from "../api";
 import {
@@ -34,12 +34,14 @@ import {
   handleAt,
   handlesOf,
   clipBox,
+  frameAround,
   hitTestTop,
   inkOf,
   markerWidth,
   moveOp,
   resizeOp,
   restyleOp,
+  sidesOf,
   styleOf,
   tileAround,
   TEXT_LINE_HEIGHT,
@@ -50,6 +52,7 @@ import {
   type StepOp,
   type Style,
   type TextOp,
+  type Tile,
 } from "./editorShapes";
 import * as hist from "./editorHistory";
 import { runForEditorSession } from "./editorSession";
@@ -93,6 +96,10 @@ const TOOLS: { id: Tool; title: string; key: string; icon: typeof ArrowRight }[]
 ];
 
 const STROKE_KINDS: Tool[] = ["arrow", "rect", "line", "ellipse", "highlight", "pen"];
+
+// blur and highlight mix with the pixels beneath, and glyphs change shape with their size, so
+// these move over a copy of the image at its own size
+const COPIED_KINDS: Draft["kind"][] = ["blur", "highlight", "text", "step"];
 
 const COLORS = ["#ef4444", "#f59e0b", "#10b981", "#3b82f6", "#a855f7", "#ffffff", "#000000"];
 
@@ -157,13 +164,21 @@ function blankCanvas(w: number, h: number) {
   return canvas;
 }
 
+const boxStyle = (box: Box = { x: 0, y: 0, w: 0, h: 0 }) => ({
+  left: `${box.x}px`,
+  top: `${box.y}px`,
+  width: `${box.w}px`,
+  height: `${box.h}px`,
+});
+
 const replaceAt = (list: Op[], index: number, op: Op) => list.map((o, i) => (i === index ? op : o));
 
 export function Editor() {
   let canvasRef!: HTMLCanvasElement;
-  let liveRef!: HTMLCanvasElement;
+  const liveRefs: HTMLCanvasElement[] = [];
   let wrapRef!: HTMLDivElement;
   const measureCtx = blankCanvas(1, 1).getContext("2d")!;
+  const outlineStrip = document.createElement("canvas");
   const prefs = readPrefs();
 
   const [imagePath, setImagePath] = createSignal<string | null>(null);
@@ -188,8 +203,10 @@ export function Editor() {
   const [status, setStatus] = createSignal<{ tone: string; msg: string } | null>(null);
   const [isHdrSource, setIsHdrSource] = createSignal(false);
   const [hdrSidecarPath, setHdrSidecarPath] = createSignal<string | null>(null);
-  // where the live canvas lies over the image, in css pixels
-  const [liveBox, setLiveBox] = createSignal<Box | null>(null);
+  // where the live canvases and the shade around a crop lie over the image, in css pixels
+  const [liveBoxes, setLiveBoxes] = createSignal<Box[]>([]);
+  const [shades, setShades] = createSignal<Box[]>([]);
+  const [liveCopy, setLiveCopy] = createSignal(false);
 
   // what the full canvas shows, so a shape added on top is drawn without starting over
   let painted: hist.Snapshot<Base> | null = null;
@@ -265,7 +282,8 @@ export function Editor() {
     }
     painted = null;
     draw = () => {};
-    setLiveBox(null);
+    setLiveBoxes([]);
+    setShades([]);
     setLiveOps(null);
     setSelected(null);
     setDraft(null);
@@ -724,54 +742,65 @@ export function Editor() {
 
   // a scroll by part of a device pixel can round the two canvases apart
   function onScroll() {
-    if (!liveBox()) return;
+    if (!liveBoxes().length) return;
     const now = shownOn();
     if (now.w === shown.w && now.h === shown.h && now.dx === shown.dx && now.dy === shown.dy) return;
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(draw);
   }
 
-  // shapes in motion go on a small canvas over a copy of the pixels beneath them, so a
-  // pointer move costs their size and not the capture's
+  const placeOver = ({ x, y, w, h }: Box): Box => {
+    const dpr = window.devicePixelRatio;
+    return { x: x / dpr + shown.dx, y: y / dpr + shown.dy, w: w / dpr, h: h / dpr };
+  };
+
+  function showLive(tiles: Tile[], shade: Box[], copied = false) {
+    setLiveCopy(copied);
+    setLiveBoxes(tiles.map((tile) => placeOver(tile.screen)));
+    setShades(shade.map(placeOver));
+    for (const canvas of liveRefs.slice(tiles.length)) if (canvas.width) canvas.width = 0;
+  }
+
+  // an empty canvas for a tile, with no more pixels than the screen draws from
+  function clearLive(canvas: HTMLCanvasElement, { image, block }: Tile) {
+    canvas.width = 0;
+    resizeEditorCanvas(canvas, image.w / block, image.h / block);
+    const ctx = canvas.getContext("2d");
+    ctx?.scale(1 / block, 1 / block);
+    return ctx;
+  }
+
+  // shapes in motion go on a small canvas of their own, so a pointer move costs their size
+  // on screen and not the capture's
   function paintLive(still: CanvasRenderingContext2D, list: Op[], d: Draft | null, selection: Op | null, s: number) {
     const { width, height } = still.canvas;
-    const boxes = list.map((op) => inkOf(op, measureText));
-    if (d?.kind === "crop") boxes.push({ x: 0, y: 0, w: width, h: height });
-    else if (d) boxes.push(inkOf(d, measureText));
+    shown = shownOn();
+    if (d?.kind === "crop") return paintCropDraft(still, d);
+    const live = d ? [...list, d] : list;
+    const boxes = live.map((op) => inkOf(op, measureText));
     if (selection) {
       const pad = HANDLE_SIZE / s + 8;
       const b = bboxOf(selection, measureText);
       boxes.push({ x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2 });
     }
-    shown = shownOn();
-    const tile = tileAround(boxes, width, height, shown.w, shown.h);
-    if (!tile) {
-      setLiveBox(null);
-      if (liveRef.width) liveRef.width = 0;
-      return;
-    }
-    const { image, screen } = tile;
-    const dpr = window.devicePixelRatio;
-    setLiveBox({
-      x: screen.x / dpr + shown.dx,
-      y: screen.y / dpr + shown.dy,
-      w: screen.w / dpr,
-      h: screen.h / dpr,
-    });
-    const ctx = liveRef.getContext("2d");
+    const around = tileAround(boxes, width, height, shown.w, shown.h);
+    const copied = live.some((op) => COPIED_KINDS.includes(op.kind));
+    const tile = around && copied ? { ...around, block: 1 } : around;
+    showLive(tile ? [tile] : [], [], copied);
+    const ctx = tile && clearLive(liveRefs[0], tile);
     if (!ctx) return;
-    resizeEditorCanvas(liveRef, image.w, image.h);
+    const { image, block } = tile;
     // the selection outline's dashes end as the shapes below left them
     ctx.lineCap = still.lineCap;
-    const beneath = still.getImageData(image.x, image.y, image.w, image.h);
-    ctx.putImageData(beneath, 0, 0);
-    // frees the copy now, a collection would come many frames later
-    beneath.data.buffer.transfer(0);
+    if (copied) {
+      const beneath = still.getImageData(image.x, image.y, image.w, image.h);
+      ctx.putImageData(beneath, 0, 0);
+      // frees the copy now, a collection would come many frames later
+      beneath.data.buffer.transfer(0);
+    }
     const placed = (op: Op) => moveOp(op, -image.x, -image.y);
-    for (const op of list) renderOp(ctx, placed(op));
-    if (d?.kind === "crop") drawCropDraft(ctx, d);
-    else if (d) renderOp(ctx, placed(d));
-    if (selection) drawSelection(ctx, placed(selection), s);
+    for (const op of live) renderOp(ctx, placed(op));
+    if (selection) drawSelection(ctx, placed(selection), s, block);
   }
 
   // Read-only composite, without selection chrome or drafts. An unannotated
@@ -946,38 +975,58 @@ export function Editor() {
     ctx.stroke();
   }
 
-  function drawCropDraft(ctx: CanvasRenderingContext2D, d: CropDraft) {
-    // dim everything outside the crop, dashed outline on the kept region
-    const { x, y } = d.origin;
-    const { w, h } = d.size;
-    const cw = ctx.canvas.width;
-    const ch = ctx.canvas.height;
-    ctx.save();
-    ctx.fillStyle = "rgba(0,0,0,0.55)";
-    ctx.fillRect(0, 0, cw, y);
-    ctx.fillRect(0, y + h, cw, ch - y - h);
-    ctx.fillRect(0, y, x, h);
-    ctx.fillRect(x + w, y, cw - x - w, h);
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([8, 5]);
-    ctx.shadowColor = "rgba(0,0,0,0.8)";
-    ctx.shadowBlur = 4;
-    ctx.strokeRect(x, y, w, h);
-    ctx.restore();
+  // the engine blurs the whole box around a shape for its shadow, so each side of an outline
+  // is stroked on a strip of its own, wide enough for the blur, and then laid on the canvas
+  function drawOutline(ctx: CanvasRenderingContext2D, b: Box, width: number, dash: number[], shadow: string, block: number) {
+    const blur = 4 / block;
+    const reach = Math.ceil(blur * 1.5);
+    const at = { x: b.x / block, y: b.y / block, w: b.w / block, h: b.h / block };
+    for (const part of sidesOf(at, Math.ceil(width / block / 2) + reach + 1)) {
+      const { x, y, w, h } = clipBox(part, ctx.canvas.width, ctx.canvas.height);
+      if (w <= 0 || h <= 0) continue;
+      outlineStrip.width = 0;
+      resizeEditorCanvas(outlineStrip, w + reach * 2, h + reach * 2);
+      const pen = outlineStrip.getContext("2d");
+      if (!pen) return;
+      pen.translate(reach - x, reach - y);
+      pen.strokeStyle = "#ffffff";
+      pen.lineCap = ctx.lineCap;
+      pen.lineJoin = ctx.lineJoin;
+      pen.lineWidth = width / block;
+      pen.setLineDash(dash.map((length) => length / block));
+      pen.shadowColor = shadow;
+      pen.shadowBlur = blur;
+      pen.strokeRect(at.x, at.y, at.w, at.h);
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(outlineStrip, reach, reach, w, h, x, y, w, h);
+      ctx.restore();
+    }
   }
 
-  function drawSelection(ctx: CanvasRenderingContext2D, op: Op, s: number) {
+  // dim everything outside the crop, dashed outline on the kept region. only the outline
+  // needs a canvas, plain boxes shade the rest
+  function paintCropDraft(still: CanvasRenderingContext2D, d: CropDraft) {
+    const { width, height } = still.canvas;
+    const { tiles, around } = frameAround({ ...d.origin, ...d.size }, width, height, shown.w, shown.h);
+    showLive(tiles, around);
+    tiles.forEach((tile, i) => {
+      const ctx = clearLive(liveRefs[i], tile);
+      if (!ctx) return;
+      const { image, block } = tile;
+      ctx.lineCap = still.lineCap;
+      const kept = { x: d.origin.x - image.x, y: d.origin.y - image.y, ...d.size };
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(0, 0, image.w, image.h);
+      ctx.clearRect(kept.x, kept.y, kept.w, kept.h);
+      drawOutline(ctx, kept, 1.5, [8, 5], "rgba(0,0,0,0.8)", block);
+    });
+  }
+
+  function drawSelection(ctx: CanvasRenderingContext2D, op: Op, s: number, block: number) {
     const b = bboxOf(op, measureText);
+    drawOutline(ctx, b, 1.5 / s, [7 / s, 5 / s], "rgba(0,0,0,0.9)", block);
     ctx.save();
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.5 / s;
-    ctx.setLineDash([7 / s, 5 / s]);
-    ctx.shadowColor = "rgba(0,0,0,0.9)";
-    ctx.shadowBlur = 4;
-    ctx.strokeRect(b.x, b.y, b.w, b.h);
-    ctx.setLineDash([]);
-    ctx.shadowBlur = 0;
     ctx.fillStyle = "#ffffff";
     ctx.strokeStyle = "#1d4f91";
     ctx.lineWidth = 1 / s;
@@ -1736,18 +1785,19 @@ export function Editor() {
             onLostPointerCapture={onPointerCancel}
             onDblClick={onDoubleClick}
           />
-          <canvas
-            ref={liveRef}
-            class="editor-live"
-            hidden={!liveBox()}
-            style={{
-              left: `${liveBox()?.x ?? 0}px`,
-              top: `${liveBox()?.y ?? 0}px`,
-              width: `${liveBox()?.w ?? 0}px`,
-              height: `${liveBox()?.h ?? 0}px`,
-              "image-rendering": scale() >= 1 ? "pixelated" : "auto",
-            }}
-          />
+          <Index each={shades()}>{(box) => <div class="editor-shade" style={boxStyle(box())} />}</Index>
+          {[0, 1, 2, 3].map((i) => (
+            <canvas
+              ref={(el) => (liveRefs[i] = el)}
+              class="editor-live"
+              hidden={!liveBoxes()[i]}
+              style={{
+                ...boxStyle(liveBoxes()[i]),
+                background: liveCopy() ? "var(--ink-1)" : undefined,
+                "image-rendering": scale() >= 1 ? "pixelated" : "auto",
+              }}
+            />
+          ))}
           <Show when={textEdit()}>
             {(edit) => (
               <textarea
