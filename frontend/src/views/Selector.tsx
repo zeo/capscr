@@ -1,6 +1,6 @@
 import { onCleanup, onMount } from "solid-js";
 import { fileSrc, invoke } from "../host";
-import { aspectTarget } from "./selection";
+import { aspectTarget, modifierTracker } from "./selection";
 
 interface WindowRect {
   id: number;
@@ -59,6 +59,7 @@ export function Selector() {
   let zoom = 8;
   let shiftHeld = false;
   let altHeld = false;
+  let ctrlHeld = false;
   let finished = false;
   let raf = 0;
   let selectionScaleX = 1;
@@ -328,8 +329,6 @@ export function Selector() {
     const point = toFrame(e);
     cursorX = point.x;
     cursorY = point.y;
-    shiftHeld = e.shiftKey;
-    altHeld = e.altKey;
     if (altHeld) requestFrame();
     if (mouseDown) {
       const desktop = toDesktop(e);
@@ -354,7 +353,7 @@ export function Selector() {
   const onMouseDown = async (e: MouseEvent) => {
     if (e.button !== 0) return;
     const point = toFrame(e);
-    if (e.altKey) {
+    if (altHeld) {
       try {
         await loadFrame();
       } catch (error) {
@@ -385,8 +384,6 @@ export function Selector() {
     endX = desktop.x;
     endY = desktop.y;
     mouseDown = false;
-    shiftHeld = e.shiftKey;
-    altHeld = e.altKey;
     if (altHeld) requestFrame();
     shareDrag();
     if (Math.abs(endX - startX) <= CLICK_THRESHOLD && Math.abs(endY - startY) <= CLICK_THRESHOLD) {
@@ -402,16 +399,29 @@ export function Selector() {
             }
           : { kind: "full_screen" },
       );
-    } else if (!e.ctrlKey) {
+    } else if (!ctrlHeld) {
       commitRegion();
     } else {
       schedule();
     }
   };
 
+  let heldAfter = modifierTracker();
+  const readModifiers = (e: KeyboardEvent) => {
+    ({ shift: shiftHeld, alt: altHeld, ctrl: ctrlHeld } = heldAfter(e));
+  };
+
+  // wayland sends no key releases to a window that loses the keyboard. the engine reports the
+  // loss to the focused element alone, so the root takes the focus back to hear of the next one
+  const onBlur = () => {
+    heldAfter = modifierTracker();
+    shiftHeld = altHeld = ctrlHeld = false;
+    root.focus();
+    schedule();
+  };
+
   const onKeyDown = (e: KeyboardEvent) => {
-    shiftHeld = e.shiftKey;
-    altHeld = e.altKey;
+    readModifiers(e);
     if (altHeld) requestFrame();
     if (e.key === "Escape") return finish({ kind: "cancelled" });
     if (e.key === "Enter" || e.key === " ") {
@@ -424,7 +434,7 @@ export function Selector() {
       ArrowDown: [0, 1],
     };
     const delta = arrows[e.key];
-    if (!delta) return;
+    if (!delta) return schedule();
     e.preventDefault();
     const [dx, dy] = delta;
     if (e.ctrlKey && e.shiftKey && dragStarted) {
@@ -455,8 +465,7 @@ export function Selector() {
   };
 
   const onKeyUp = (e: KeyboardEvent) => {
-    shiftHeld = e.shiftKey;
-    altHeld = e.altKey;
+    readModifiers(e);
     schedule();
   };
 
@@ -500,6 +509,7 @@ export function Selector() {
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("resize", schedule);
+    root.focus();
     schedule();
   });
 
@@ -517,6 +527,8 @@ export function Selector() {
     <div
       ref={root}
       class="selector"
+      tabIndex={-1}
+      onBlur={onBlur}
       onMouseMove={onMouseMove}
       onMouseLeave={onMouseLeave}
       onMouseDown={onMouseDown}
