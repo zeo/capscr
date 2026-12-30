@@ -13,6 +13,20 @@ const CLIPBOARD_RETRY_DELAY_MS: u64 = 100;
 
 static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
+// an x11 selection is gone with its last handle unless a clipboard manager takes the copy
+// over then. where none runs, this one stays so the copy can still be pasted
+#[cfg(target_os = "linux")]
+static KEPT: Mutex<Option<Clipboard>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn x11_clipboard_manager_runs() -> Result<bool> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let (conn, _) = x11rb::connect(None)?;
+    let selection = conn.intern_atom(false, b"CLIPBOARD_MANAGER")?.reply()?.atom;
+    let owner = conn.get_selection_owner(selection)?.reply()?.owner;
+    Ok(owner != x11rb::NONE)
+}
+
 pub struct ClipboardManager {
     clipboard: Clipboard,
 }
@@ -20,6 +34,11 @@ pub struct ClipboardManager {
 impl ClipboardManager {
     pub fn new() -> Result<Self> {
         let clipboard = Clipboard::new()?;
+        #[cfg(target_os = "linux")]
+        if !crate::capture::gui_is_wayland() {
+            let kept = !x11_clipboard_manager_runs().unwrap_or(true);
+            *KEPT.lock().unwrap() = kept.then(Clipboard::new).transpose()?;
+        }
         Ok(Self { clipboard })
     }
 
@@ -731,5 +750,19 @@ mod tests {
 
         assert_eq!(get_unique_filepath(&base), base);
         assert!(!dir.path().join("missing").exists());
+    }
+
+    // without a display, or beside a clipboard manager, there is nothing to see here
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_x11_copy_outlives_its_handle_only_where_no_manager_takes_it() {
+        if crate::capture::gui_is_wayland() || x11_clipboard_manager_runs().unwrap_or(true) {
+            return;
+        }
+        ClipboardManager::new()
+            .unwrap()
+            .copy_text("capscr")
+            .unwrap();
+        assert_eq!(Clipboard::new().unwrap().get_text().unwrap(), "capscr");
     }
 }
