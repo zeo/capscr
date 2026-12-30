@@ -385,6 +385,12 @@ fn register_commands(app: ceri::App) -> ceri::App {
             command!(|call| overlay::linux::selector_frame(&call.window)),
         )
         .blocking_json_command(
+            "selector_pixels",
+            command!(|call, x: u32, y: u32, width: u32, height: u32| {
+                overlay::linux::selector_pixels(&call.window, x, y, width, height)
+            }),
+        )
+        .blocking_json_command(
             "selector_ready",
             command!(|call| overlay::linux::selector_ready(&call.window)),
         )

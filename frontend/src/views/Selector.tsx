@@ -43,10 +43,8 @@ export function Selector() {
   let colorLabel!: HTMLDivElement;
 
   let ctxInfo: SelectorContext | null = null;
-  let frame: HTMLImageElement | null = null;
-  let framePixels: CanvasRenderingContext2D | null = null;
   const loupePatch = document.createElement("canvas");
-  let frameLoading: Promise<void> | null = null;
+  let loupeBusy = false;
   let cursorX = -1;
   let cursorY = -1;
   let startX = 0;
@@ -143,25 +141,11 @@ export function Selector() {
     );
   };
 
-  // only the color loupe and picker read pixels, so most captures never pay for this copy
-  const readFrame = (x: number, y: number, width: number, height: number) => {
-    if (!framePixels && frame && ctxInfo) {
-      const canvas = document.createElement("canvas");
-      canvas.width = ctxInfo.frame_width;
-      canvas.height = ctxInfo.frame_height;
-      framePixels = canvas.getContext("2d");
-      framePixels?.drawImage(frame, 0, 0);
-    }
-    return framePixels?.getImageData(x, y, width, height) ?? null;
-  };
+  // the frame's pixels stay on the native side, the loupe and the picker ask for the few they show
+  const readFrame = (x: number, y: number, width: number, height: number) =>
+    invoke<number[]>("selector_pixels", { x, y, width, height });
 
-  const pixelAt = (x: number, y: number): [number, number, number] => {
-    if (!ctxInfo || x < 0 || y < 0 || x >= ctxInfo.frame_width || y >= ctxInfo.frame_height) {
-      return [0, 0, 0];
-    }
-    const [r, g, b] = readFrame(x, y, 1, 1)?.data ?? [0, 0, 0];
-    return [r, g, b];
-  };
+  const channels = (pixel: number) => [pixel & 0xff, (pixel >> 8) & 0xff, (pixel >> 16) & 0xff];
 
   const position = (element: HTMLElement, left: number, top: number, width: number, height: number) => {
     element.style.left = `${left}px`;
@@ -170,32 +154,51 @@ export function Selector() {
     element.style.height = `${Math.max(0, height)}px`;
   };
 
-  const loadFrame = () => {
-    if (frame) return Promise.resolve();
-    if (frameLoading) return frameLoading;
-    frameLoading = (async () => {
-      if (!ctxInfo) return;
-      const path = await invoke<string>("selector_frame");
-      await new Promise<void>((resolve, reject) => {
-        backdrop.onload = () => resolve();
-        backdrop.onerror = () => reject(new Error("selector frame image failed to load"));
-        // without cors the files-origin image taints a canvas and reading its pixels throws
-        backdrop.crossOrigin = "anonymous";
-        backdrop.src = fileSrc(path);
-      });
-      frame = backdrop;
-      schedule();
-    })();
-    return frameLoading;
+  const loadFrame = async () => {
+    const path = await invoke<string>("selector_frame");
+    await new Promise<void>((resolve, reject) => {
+      backdrop.onload = () => resolve();
+      backdrop.onerror = () => reject(new Error("selector frame image failed to load"));
+      backdrop.src = fileSrc(path);
+    });
   };
 
-  const requestFrame = () => {
-    void loadFrame().catch((error) => console.error("selector frame load failed", error));
+  const loupeWanted = () => altHeld && cursorX >= 0 && cursorY >= 0;
+
+  // draws the loupe where the pointer is, again for as long as it moved on while its pixels came
+  const trackLoupe = async () => {
+    if (loupeBusy) return;
+    loupeBusy = true;
+    try {
+      for (let drawn = false; !drawn && loupeWanted(); ) {
+        const [x, y, shownZoom] = [cursorX, cursorY, zoom];
+        await drawLoupe(x, y);
+        drawn = x === cursorX && y === cursorY && shownZoom === zoom;
+      }
+    } catch (error) {
+      console.error("selector loupe failed", error);
+    }
+    loupeBusy = false;
   };
 
-  const drawLoupe = (screenX: number, screenY: number) => {
-    if (!frame || !ctxInfo) return;
+  const drawLoupe = async (x: number, y: number) => {
+    if (!ctxInfo) return;
     const { sx, sy } = scale();
+    const sourceWidth = Math.max(1, Math.floor((MAGNIFIER_SIZE * sx) / zoom));
+    const sourceHeight = Math.max(1, Math.floor((MAGNIFIER_SIZE * sy) / zoom));
+    const sourceX = Math.max(0, Math.min(x - sourceWidth / 2, ctxInfo.frame_width - sourceWidth));
+    const sourceY = Math.max(0, Math.min(y - sourceHeight / 2, ctxInfo.frame_height - sourceHeight));
+    const patchX = Math.floor(sourceX);
+    const patchY = Math.floor(sourceY);
+    const patchWidth = Math.min(sourceWidth + 1, ctxInfo.frame_width - patchX);
+    const patchHeight = Math.min(sourceHeight + 1, ctxInfo.frame_height - patchY);
+    const pixels = await readFrame(patchX, patchY, patchWidth, patchHeight);
+    const g = loupe.getContext("2d");
+    const patch = loupePatch.getContext("2d");
+    if (!g || !patch || !loupeWanted()) return;
+
+    const screenX = x / sx;
+    const screenY = y / sy;
     let left = screenX + 30;
     let top = screenY + 30;
     if (left + MAGNIFIER_SIZE > window.innerWidth) left = Math.max(0, screenX - MAGNIFIER_SIZE - 30);
@@ -211,20 +214,11 @@ export function Selector() {
       loupe.width = size;
       loupe.height = size;
     }
-    const sourceWidth = Math.max(1, Math.floor((MAGNIFIER_SIZE * sx) / zoom));
-    const sourceHeight = Math.max(1, Math.floor((MAGNIFIER_SIZE * sy) / zoom));
-    const sourceX = Math.max(0, Math.min(cursorX - sourceWidth / 2, ctxInfo.frame_width - sourceWidth));
-    const sourceY = Math.max(0, Math.min(cursorY - sourceHeight / 2, ctxInfo.frame_height - sourceHeight));
-    const g = loupe.getContext("2d");
-    if (!g) return;
-    // drawing from the frame itself converts all of it on every move
-    const patchX = Math.floor(sourceX);
-    const patchY = Math.floor(sourceY);
-    const patch = readFrame(patchX, patchY, sourceWidth + 1, sourceHeight + 1);
-    if (!patch) return;
-    loupePatch.width = patch.width;
-    loupePatch.height = patch.height;
-    loupePatch.getContext("2d")?.putImageData(patch, 0, 0);
+    loupePatch.width = patchWidth;
+    loupePatch.height = patchHeight;
+    const image = patch.createImageData(patchWidth, patchHeight);
+    new Uint32Array(image.data.buffer).set(pixels);
+    patch.putImageData(image, 0, 0);
     g.imageSmoothingEnabled = false;
     g.drawImage(
       loupePatch,
@@ -246,24 +240,17 @@ export function Selector() {
     g.lineTo(size / 2, size / 2 + 10 * dpr);
     g.stroke();
 
-    const color = pixelAt(cursorX, cursorY);
+    const inFrame = x < ctxInfo.frame_width && y < ctxInfo.frame_height;
+    const color = channels(inFrame ? pixels[(y - patchY) * patchWidth + x - patchX] : 0);
     colorLabel.textContent = `#${color.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+    [loupe, colorLabel].forEach((element) => (element.style.display = "block"));
   };
 
   const render = () => {
     raf = 0;
     if (!ctxInfo) return;
-    const { sx, sy } = scale();
-    if (cursorX >= 0 && cursorY >= 0) {
-      const screenX = cursorX / sx;
-      const screenY = cursorY / sy;
-      const showLoupe = altHeld && frame !== null;
-      loupe.style.display = showLoupe ? "block" : "none";
-      colorLabel.style.display = showLoupe ? "block" : "none";
-      if (showLoupe) drawLoupe(screenX, screenY);
-    } else {
-      [loupe, colorLabel].forEach((element) => (element.style.display = "none"));
-    }
+    if (loupeWanted()) void trackLoupe();
+    else [loupe, colorLabel].forEach((element) => (element.style.display = "none"));
 
     let rect: { left: number; top: number; width: number; height: number } | null = null;
     let label = "";
@@ -329,7 +316,6 @@ export function Selector() {
     const point = toFrame(e);
     cursorX = point.x;
     cursorY = point.y;
-    if (altHeld) requestFrame();
     if (mouseDown) {
       const desktop = toDesktop(e);
       endX = desktop.x;
@@ -355,13 +341,12 @@ export function Selector() {
     const point = toFrame(e);
     if (altHeld) {
       try {
-        await loadFrame();
+        const [pixel] = await readFrame(point.x, point.y, 1, 1);
+        const [r, g, b] = channels(pixel);
+        finish({ kind: "color", r, g, b });
       } catch (error) {
-        console.error("selector frame load failed", error);
-        return;
+        console.error("selector color pick failed", error);
       }
-      const [r, g, b] = pixelAt(point.x, point.y);
-      finish({ kind: "color", r, g, b });
       return;
     }
     const desktop = toDesktop(e);
@@ -384,7 +369,6 @@ export function Selector() {
     endX = desktop.x;
     endY = desktop.y;
     mouseDown = false;
-    if (altHeld) requestFrame();
     shareDrag();
     if (Math.abs(endX - startX) <= CLICK_THRESHOLD && Math.abs(endY - startY) <= CLICK_THRESHOLD) {
       const target = windowAt(e.clientX, e.clientY);
@@ -422,7 +406,6 @@ export function Selector() {
 
   const onKeyDown = (e: KeyboardEvent) => {
     readModifiers(e);
-    if (altHeld) requestFrame();
     if (e.key === "Escape") return finish({ kind: "cancelled" });
     if (e.key === "Enter" || e.key === " ") {
       return hasSelection() ? commitRegion() : finish({ kind: "full_screen" });
@@ -518,7 +501,6 @@ export function Selector() {
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("resize", schedule);
-    frame = null;
     dragChannel.close();
     if (raf) cancelAnimationFrame(raf);
   });

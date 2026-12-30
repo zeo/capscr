@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ceri::{AppHandle, WindowAction, WindowConfig};
-use image::RgbaImage;
+use image::{GenericImageView, RgbaImage};
 use serde::Serialize;
 
 use crate::capture::{gui_is_wayland as is_wayland_session, Rectangle};
@@ -664,6 +664,38 @@ pub fn selector_frame(label: &str) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+// part of the frozen frame, row by row, each pixel as the bytes r, g, b, 255 of an ImageData.
+// the page's loupe and color picker ask here, since a canvas they could read the frame from
+// costs hundreds of ms and the frame's size in memory at 4k
+pub fn selector_pixels(
+    label: &str,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u32>, String> {
+    let guard = ACTIVE.lock().unwrap();
+    let active = guard.as_ref().ok_or("no active selection")?;
+    let surface = active
+        .surfaces
+        .iter()
+        .find(|surface| surface.label == label)
+        .ok_or("selector surface is unavailable")?;
+    frame_pixels(&surface.frame, x, y, width, height)
+        .ok_or_else(|| "pixels outside the selector frame".into())
+}
+
+fn frame_pixels(frame: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u32>> {
+    let inside = x.checked_add(width)? <= frame.width() && y.checked_add(height)? <= frame.height();
+    inside.then(|| {
+        frame
+            .view(x, y, width, height)
+            .pixels()
+            .map(|(_, _, pixel)| u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 255]))
+            .collect()
+    })
+}
+
 pub fn selector_ready(label: &str) -> Result<(), String> {
     let windows = APP
         .get()
@@ -820,6 +852,21 @@ mod tests {
         assert_eq!(image.get_pixel(1, 3), &Rgba([255, 0, 0, 255]));
         assert_eq!(image.get_pixel(2, 0), &Rgba([0, 0, 255, 255]));
         assert_eq!(image.get_pixel(3, 3), &Rgba([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn frame_pixels_reads_rows_and_refuses_what_lies_outside() {
+        let mut frame = patterned(6, 5);
+        frame.get_pixel_mut(2, 1)[3] = 40;
+        let pixels = frame_pixels(&frame, 2, 1, 4, 3).unwrap();
+        let bytes: Vec<u8> = pixels.iter().flat_map(|pixel| pixel.to_le_bytes()).collect();
+        let mut expected = image::imageops::crop_imm(&frame, 2, 1, 4, 3).to_image();
+        expected.pixels_mut().for_each(|pixel| pixel[3] = 255);
+        assert_eq!(&bytes, expected.as_raw());
+
+        assert!(frame_pixels(&frame, 3, 1, 4, 3).is_none());
+        assert!(frame_pixels(&frame, 0, 5, 1, 1).is_none());
+        assert!(frame_pixels(&frame, u32::MAX, 0, 1, 1).is_none());
     }
 
     fn patterned(width: u32, height: u32) -> RgbaImage {
