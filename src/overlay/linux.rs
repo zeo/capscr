@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ceri::{AppHandle, WindowAction, WindowConfig};
@@ -33,6 +34,7 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 struct ActiveSelection {
     surfaces: Vec<SelectorSurface>,
     ready: HashSet<String>,
+    staging: Vec<(String, JoinHandle<Result<PathBuf, String>>)>,
     staged_frames: Vec<PathBuf>,
     focus_label: String,
     tx: Sender<SelectionResult>,
@@ -541,13 +543,25 @@ pub fn select(frozen_frame: Option<Arc<RgbaImage>>) -> SelectionResult {
         .iter()
         .map(|surface| (surface.label.clone(), surface.rect))
         .collect();
-    *ACTIVE.lock().unwrap() = Some(ActiveSelection {
+    let mut active = ACTIVE.lock().unwrap();
+    // the pages take longer to start than their pictures take to encode
+    let staging = surfaces
+        .iter()
+        .map(|surface| {
+            let (label, frame) = (surface.label.clone(), surface.frame.clone());
+            let staged = label.clone();
+            (label, std::thread::spawn(move || stage_frame(&staged, &frame)))
+        })
+        .collect();
+    *active = Some(ActiveSelection {
         surfaces,
         ready: HashSet::new(),
+        staging,
         staged_frames: Vec::new(),
         focus_label,
         tx,
     });
+    drop(active);
 
     for (label, rect) in windows {
         build_selector_window(window_control, &label, rect, pure_wayland);
@@ -621,20 +635,26 @@ pub fn selector_context(label: &str) -> Result<SelectorContext, String> {
     })
 }
 
-// stage the frozen frame as a fast png in the app cache and hand back its path
-// so the page loads it over ceri's file scope instead of json-encoding pixels
 pub fn selector_frame(label: &str) -> Result<String, String> {
-    let frame = {
-        let guard = ACTIVE.lock().unwrap();
-        let active = guard.as_ref().ok_or("no active selection")?;
-        active
-            .surfaces
+    let staging = {
+        let mut guard = ACTIVE.lock().unwrap();
+        let active = guard.as_mut().ok_or("no active selection")?;
+        let index = active
+            .staging
             .iter()
-            .find(|surface| surface.label == label)
-            .ok_or("selector surface is unavailable")?
-            .frame
-            .clone()
+            .position(|(staged, _)| staged == label)
+            .ok_or("selector surface is unavailable")?;
+        active.staging.swap_remove(index).1
     };
+    let path = staging
+        .join()
+        .map_err(|_| "staging the selector frame panicked")??;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+// stage the frozen frame as a fast png in the app cache, so the page loads it over ceri's
+// file scope instead of json-encoding pixels
+fn stage_frame(label: &str, frame: &Arc<RgbaImage>) -> Result<PathBuf, String> {
     let dir = crate::commands::app_cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("selector");
@@ -650,18 +670,25 @@ pub fn selector_frame(label: &str) -> Result<String, String> {
     // unfiltered, the fast deflate mode packs almost nothing and the page is slow to decode it
     crate::clipboard::write_png_with(
         file,
-        &frame,
+        frame,
         png::DeflateCompression::FdeflateUltraFast,
         png::Filter::Up,
     )
     .map_err(|error| error.to_string())?;
-    if let Some(active) = ACTIVE.lock().unwrap().as_mut() {
-        active.staged_frames.push(path.clone());
-    } else {
+    let mut guard = ACTIVE.lock().unwrap();
+    // the selection can end while its picture is encoded, and another can have begun
+    let active = guard.as_mut().filter(|active| {
+        active
+            .surfaces
+            .iter()
+            .any(|surface| Arc::ptr_eq(&surface.frame, frame))
+    });
+    let Some(active) = active else {
         let _ = std::fs::remove_file(&path);
         return Err("no active selection".into());
-    }
-    Ok(path.to_string_lossy().into_owned())
+    };
+    active.staged_frames.push(path.clone());
+    Ok(path)
 }
 
 // part of the frozen frame, row by row, each pixel as the bytes r, g, b, 255 of an ImageData.
