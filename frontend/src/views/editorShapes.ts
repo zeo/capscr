@@ -206,6 +206,12 @@ export interface Tile {
   block: number;
 }
 
+// the whole device pixel the engine moves a canvas's edge to. it holds positions in 64ths of
+// one, so an edge that float error leaves just under a half still rounds up
+export function devicePixel(at: number, dpr: number): number {
+  return Math.sign(at) * Math.round(Math.round(Math.abs(at) * dpr * 64) / 64);
+}
+
 // the blocks from..to, widened until both ends fall on whole device pixels
 function wholePixels(from: number, to: number, blocks: number, size: number): [number, number] {
   const ratio = size / blocks;
@@ -249,7 +255,7 @@ export function tileAround(boxes: Box[], w: number, h: number, shownW: number, s
   };
 }
 
-const outset = (b: Box, by: number): Box => ({ x: b.x - by, y: b.y - by, w: b.w + by * 2, h: b.h + by * 2 });
+export const outset = (b: Box, by: number): Box => ({ x: b.x - by, y: b.y - by, w: b.w + by * 2, h: b.h + by * 2 });
 
 const holds = (a: Box, b: Box) => a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h;
 
@@ -276,20 +282,54 @@ export function sidesOf(box: Box, pad: number): Box[] {
   return inner.w > 0 && inner.h > 0 ? framePieces(outer, inner) : [outer];
 }
 
-// the tiles that hold a box's sides, and the rest of the image around them in device pixels
-export function frameAround(box: Box, w: number, h: number, shownW: number, shownH: number) {
-  const image = { x: 0, y: 0, w: shownW, h: shownH };
+// the tiles that hold a box's sides
+export function frameAround(box: Box, w: number, h: number, shownW: number, shownH: number): Tile[] {
   const outer = tileAround([outset(box, FRAME_PAD)], w, h, shownW, shownH);
-  if (!outer) return { tiles: [], around: [image] };
-  const around = framePieces(image, outer.screen).filter(({ w, h }) => w > 0 && h > 0);
+  if (!outer) return [];
   const free = outset(box, -FRAME_PAD);
   const inner = tileAround([outset(box, -FRAME_PAD * 4)], w, h, shownW, shownH);
-  if (!inner || !holds(free, inner.image)) return { tiles: [outer], around };
+  if (!inner || !holds(free, inner.image)) return [outer];
   const screens = framePieces(outer.screen, inner.screen);
-  const tiles = framePieces(outer.image, inner.image)
+  return framePieces(outer.image, inner.image)
     .map((image, i) => ({ image, screen: screens[i], block: outer.block }))
     .filter(({ screen }) => screen.w > 0 && screen.h > 0);
-  return { tiles, around };
+}
+
+const filled = ({ w, h }: Box) => w > 0 && h > 0;
+
+export function overlap(a: Box, b: Box): Box | null {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  const both = { x, y, w: Math.min(a.x + a.w, b.x + b.w) - x, h: Math.min(a.y + a.h, b.y + b.h) - y };
+  return filled(both) ? both : null;
+}
+
+// the parts of a w x h image outside a box, in device pixels from its corner on screen.
+// spill is how many more the engine can paint past each of the image's edges
+export function shadeAround(box: Box, w: number, h: number, shownW: number, shownH: number, spill: number): Box[] {
+  const image = outset({ x: 0, y: 0, w: shownW, h: shownH }, spill);
+  const across = (at: number) => Math.min(Math.max(Math.round((at * shownW) / w), -spill), shownW + spill);
+  const down = (at: number) => Math.min(Math.max(Math.round((at * shownH) / h), -spill), shownH + spill);
+  const [x, y] = [across(box.x), down(box.y)];
+  return framePieces(image, { x, y, w: across(box.x + box.w) - x, h: down(box.y + box.h) - y }).filter(filled);
+}
+
+// how far inside the scroll view's edges the boxes stop, in device pixels. the page knows
+// the view's size only to half a css pixel
+const VIEW_EDGE = 3;
+
+// boxes cut short of the scroll view's edges, and strips along those that the boxes reach.
+// the view can end inside a device pixel, which then shows the image and any other canvas,
+// but a plain box only if the view covers half of it
+export function cutToView(boxes: Box[], view: Box) {
+  const left = Math.floor(view.x);
+  const top = Math.floor(view.y);
+  const whole = { x: left, y: top, w: Math.ceil(view.x + view.w) - left, h: Math.ceil(view.y + view.h) - top };
+  const inner = outset(whole, -VIEW_EDGE);
+  return {
+    within: boxes.map((box) => overlap(box, inner)).filter((box) => box !== null),
+    edges: framePieces(outset(whole, VIEW_EDGE), inner).filter((edge) => boxes.some((box) => overlap(box, edge))),
+  };
 }
 
 export function hitTest(op: Op, p: Point, measure: MeasureText): boolean {

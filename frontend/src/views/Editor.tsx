@@ -34,13 +34,18 @@ import {
   handleAt,
   handlesOf,
   clipBox,
+  cutToView,
+  devicePixel,
   frameAround,
   hitTestTop,
   inkOf,
   markerWidth,
   moveOp,
+  outset,
+  overlap,
   resizeOp,
   restyleOp,
+  shadeAround,
   sidesOf,
   styleOf,
   tileAround,
@@ -210,7 +215,7 @@ export function Editor() {
 
   // what the full canvas shows, so a shape added on top is drawn without starting over
   let painted: hist.Snapshot<Base> | null = null;
-  let shown = { w: 0, h: 0, dx: 0, dy: 0 };
+  let shown = { w: 0, h: 0, dx: 0, dy: 0, view: { x: 0, y: 0, w: 0, h: 0 } };
 
   let drag: Drag | null = null;
   let loadGeneration = 0;
@@ -724,27 +729,35 @@ export function Editor() {
     painted = { base, ops: list };
   }
 
-  // the engine moves a canvas's edges onto whole device pixels: the size it then has, and
-  // how far its corner went in css pixels
+  // the engine moves a canvas's edges onto whole device pixels: the size it then has, how
+  // far its corner went in css pixels, and where the scroll view lies from there
   function shownOn() {
     const dpr = window.devicePixelRatio;
     const rect = canvasRef.getBoundingClientRect();
-    const whole = (at: number) => Math.sign(at) * Math.round(Math.abs(at) * dpr);
-    const left = whole(rect.left);
-    const top = whole(rect.top);
+    const left = devicePixel(rect.left, dpr);
+    const top = devicePixel(rect.top, dpr);
+    const wrap = wrapRef.getBoundingClientRect();
     return {
-      w: whole(rect.right) - left,
-      h: whole(rect.bottom) - top,
+      w: devicePixel(rect.right, dpr) - left,
+      h: devicePixel(rect.bottom, dpr) - top,
       dx: left / dpr - rect.left,
       dy: top / dpr - rect.top,
+      view: {
+        x: wrap.left * dpr - left,
+        y: wrap.top * dpr - top,
+        w: wrapRef.clientWidth * dpr,
+        h: wrapRef.clientHeight * dpr,
+      },
     };
   }
 
-  // a scroll by part of a device pixel can round the two canvases apart
+  // a scroll by part of a device pixel can round the two canvases apart, and any scroll moves
+  // the view's edges over the shade around a crop
   function onScroll() {
     if (!liveBoxes().length) return;
     const now = shownOn();
-    if (now.w === shown.w && now.h === shown.h && now.dx === shown.dx && now.dy === shown.dy) return;
+    const inPlace = now.w === shown.w && now.h === shown.h && now.dx === shown.dx && now.dy === shown.dy;
+    if (inPlace && draft()?.kind !== "crop") return;
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(draw);
   }
@@ -754,15 +767,15 @@ export function Editor() {
     return { x: x / dpr + shown.dx, y: y / dpr + shown.dy, w: w / dpr, h: h / dpr };
   };
 
-  function showLive(tiles: Tile[], shade: Box[], copied = false) {
+  function showLive(canvases: Box[], shade: Box[], copied = false) {
     setLiveCopy(copied);
-    setLiveBoxes(tiles.map((tile) => placeOver(tile.screen)));
+    setLiveBoxes(canvases.map(placeOver));
     setShades(shade.map(placeOver));
-    for (const canvas of liveRefs.slice(tiles.length)) if (canvas.width) canvas.width = 0;
+    for (const canvas of liveRefs.slice(canvases.length)) if (canvas.width) canvas.width = 0;
   }
 
   // an empty canvas for a tile, with no more pixels than the screen draws from
-  function clearLive(canvas: HTMLCanvasElement, { image, block }: Tile) {
+  function clearLive(canvas: HTMLCanvasElement, { image, block }: Pick<Tile, "image" | "block">) {
     canvas.width = 0;
     resizeEditorCanvas(canvas, image.w / block, image.h / block);
     const ctx = canvas.getContext("2d");
@@ -786,7 +799,7 @@ export function Editor() {
     const around = tileAround(boxes, width, height, shown.w, shown.h);
     const copied = live.some((op) => COPIED_KINDS.includes(op.kind));
     const tile = around && copied ? { ...around, block: 1 } : around;
-    showLive(tile ? [tile] : [], [], copied);
+    showLive(tile ? [tile.screen] : [], [], copied);
     const ctx = tile && clearLive(liveRefs[0], tile);
     if (!ctx) return;
     const { image, block } = tile;
@@ -1005,21 +1018,33 @@ export function Editor() {
   }
 
   // dim everything outside the crop, dashed outline on the kept region. only the outline
-  // needs a canvas, plain boxes shade the rest
+  // and the view's edges need a canvas, plain boxes shade the rest
   function paintCropDraft(still: CanvasRenderingContext2D, d: CropDraft) {
     const { width, height } = still.canvas;
-    const { tiles, around } = frameAround({ ...d.origin, ...d.size }, width, height, shown.w, shown.h);
-    showLive(tiles, around);
+    const kept = { ...d.origin, ...d.size };
+    const tiles = frameAround(kept, width, height, shown.w, shown.h);
+    // unless the display scale is a power of two, float error in the engine can stretch a
+    // canvas over one more row or column. that shows on the image, and is clear on a strip
+    const spill = Number.isInteger(Math.log2(window.devicePixelRatio)) ? 0 : 1;
+    const shade = shadeAround(kept, width, height, shown.w, shown.h, spill);
+    const { within, edges } = cutToView(shade, shown.view);
+    const strips = edges.map((edge) => outset(edge, 1));
+    showLive([...tiles.map(({ screen }) => screen), ...strips], within);
     tiles.forEach((tile, i) => {
       const ctx = clearLive(liveRefs[i], tile);
       if (!ctx) return;
-      const { image, block } = tile;
       ctx.lineCap = still.lineCap;
-      const kept = { x: d.origin.x - image.x, y: d.origin.y - image.y, ...d.size };
+      const { image, block } = tile;
+      drawOutline(ctx, { ...kept, x: kept.x - image.x, y: kept.y - image.y }, 1.5, [8, 5], "rgba(0,0,0,0.8)", block);
+    });
+    strips.forEach((strip, i) => {
+      const ctx = clearLive(liveRefs[tiles.length + i], { image: strip, block: 1 });
+      if (!ctx) return;
       ctx.fillStyle = "rgba(0,0,0,0.55)";
-      ctx.fillRect(0, 0, image.w, image.h);
-      ctx.clearRect(kept.x, kept.y, kept.w, kept.h);
-      drawOutline(ctx, kept, 1.5, [8, 5], "rgba(0,0,0,0.8)", block);
+      for (const box of shade) {
+        const part = overlap(box, edges[i]);
+        if (part) ctx.fillRect(part.x - strip.x, part.y - strip.y, part.w, part.h);
+      }
     });
   }
 
@@ -1786,7 +1811,7 @@ export function Editor() {
             onDblClick={onDoubleClick}
           />
           <Index each={shades()}>{(box) => <div class="editor-shade" style={boxStyle(box())} />}</Index>
-          {[0, 1, 2, 3].map((i) => (
+          {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
             <canvas
               ref={(el) => (liveRefs[i] = el)}
               class="editor-live"

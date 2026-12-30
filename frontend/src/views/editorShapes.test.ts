@@ -3,6 +3,8 @@ import {
   bboxOf,
   extendPenDraft,
   clipBox,
+  cutToView,
+  devicePixel,
   frameAround,
   handleAt,
   handlesOf,
@@ -12,6 +14,7 @@ import {
   moveOp,
   resizeOp,
   restyleOp,
+  shadeAround,
   sidesOf,
   tileAround,
   type MeasureText,
@@ -172,6 +175,14 @@ describe("inkOf", () => {
   });
 });
 
+describe("devicePixel", () => {
+  it("rounds a half away from zero, also when float error leaves it just under", () => {
+    expect([553.6666, 553.6667, 553.65].map((at) => devicePixel(at, 1.5))).toEqual([831, 831, 830]);
+    expect([-553.6666, -553.65].map((at) => devicePixel(at, 1.5))).toEqual([-831, -830]);
+    expect(devicePixel(417.2571, 1.75)).toBe(730);
+  });
+});
+
 describe("tileAround", () => {
   const box = (x: number, y: number, w: number, h: number) => ({ x, y, w, h });
 
@@ -225,36 +236,96 @@ const coverage = (boxes: { x: number; y: number; w: number; h: number }[], w: nu
 
 describe("frameAround", () => {
   const cases = [
-    { name: "a large crop", box: { x: 500.5, y: 300.25, w: 2200, h: 1400 }, tiles: 4 },
-    { name: "one that leaves the image", box: { x: 2000, y: -200, w: 3000, h: 1500 }, tiles: 2 },
-    { name: "one too thin for a gap in the middle", box: { x: 500, y: 300, w: 2200, h: 90 }, tiles: 1 },
-    { name: "a crop just begun", box: { x: 700, y: 400, w: 0, h: 0 }, tiles: 1 },
+    { name: "a large crop", box: { x: 500.5, y: 300.25, w: 2200, h: 1400 }, count: 4 },
+    { name: "one that leaves the image", box: { x: 2000, y: -200, w: 3000, h: 1500 }, count: 2 },
+    { name: "one too thin for a gap in the middle", box: { x: 500, y: 300, w: 2200, h: 90 }, count: 1 },
+    { name: "a crop just begun", box: { x: 700, y: 400, w: 0, h: 0 }, count: 1 },
   ];
 
-  it.each(cases)("shades all but the inside of $name, once", ({ box, tiles }) => {
+  it.each(cases)("holds the sides of $name, without overlap", ({ box, count }) => {
     for (const [shownW, shownH] of [[3840, 2160], [1356, 763], [960, 540]]) {
-      const frame = frameAround(box, 3840, 2160, shownW, shownH);
-      expect(frame.tiles).toHaveLength(tiles);
-      const counts = coverage([...frame.tiles.map(({ screen }) => screen), ...frame.around], shownW, shownH);
-      const ratio = shownW / 3840;
-      for (let y = 0; y < shownH; y++) {
-        for (let x = 0; x < shownW; x++) {
-          const [at, down] = [(x + 0.5) / ratio, (y + 0.5) / ratio];
-          const near = 16;
-          const inside =
-            at > box.x + near && at < box.x + box.w - near && down > box.y + near && down < box.y + box.h - near;
-          const count = counts[y * shownW + x];
-          if (count > 1 || (count === 0 && !inside)) throw new Error(`${count} at ${x},${y} of ${shownW}`);
+      const tiles = frameAround(box, 3840, 2160, shownW, shownH);
+      expect(tiles).toHaveLength(count);
+      const counts = coverage(tiles.map(({ image }) => image), 3840, 2160);
+      expect(Math.max(...tiles.map(({ image }) => image.x + image.w))).toBeLessThanOrEqual(3840);
+      for (const reach of [-8, 0, 8]) {
+        const [left, top] = [Math.floor(box.x - reach), Math.floor(box.y - reach)];
+        const [right, bottom] = [Math.floor(box.x + box.w + reach), Math.floor(box.y + box.h + reach)];
+        const check = (x: number, y: number) => {
+          if (x < 0 || y < 0 || x >= 3840 || y >= 2160) return;
+          if (counts[y * 3840 + x] !== 1) throw new Error(`${counts[y * 3840 + x]} at ${x},${y} of ${shownW}`);
+        };
+        for (let x = left; x <= right; x++) [top, bottom].forEach((y) => check(x, y));
+        for (let y = top; y <= bottom; y++) [left, right].forEach((x) => check(x, y));
+      }
+    }
+  });
+
+  it("is empty for a crop outside the image", () => {
+    expect(frameAround({ x: 500, y: 0, w: 20, h: 20 }, 100, 100, 50, 50)).toEqual([]);
+  });
+});
+
+describe("shadeAround", () => {
+  it("leaves out only the crop, on the nearest device pixels", () => {
+    const counts = coverage(shadeAround({ x: 20.5, y: 10, w: 50, h: 30 }, 100, 80, 150, 120, 0), 150, 120);
+    for (let y = 0; y < 120; y++) {
+      for (let x = 0; x < 150; x++) {
+        const kept = x >= 31 && x < 106 && y >= 15 && y < 60;
+        if (counts[y * 150 + x] !== (kept ? 0 : 1)) throw new Error(`${counts[y * 150 + x]} at ${x},${y}`);
+      }
+    }
+  });
+
+  it("is the whole image for a crop outside it, and more by the spill", () => {
+    const outside = { x: 500, y: 0, w: 20, h: 20 };
+    expect(coverage(shadeAround(outside, 100, 100, 50, 50, 0), 50, 50).every((count) => count === 1)).toBe(true);
+    expect(shadeAround({ x: 10, y: 10, w: 200, h: 200 }, 100, 100, 50, 50, 1)).toEqual([
+      { x: -1, y: -1, w: 52, h: 6 },
+      { x: -1, y: 5, w: 6, h: 46 },
+    ]);
+  });
+});
+
+describe("cutToView", () => {
+  const image = { w: 1000, h: 700 };
+  const crops = [
+    { name: "a crop", crop: { x: 180.5, y: 130.25, w: 420, h: 300 } },
+    { name: "a crop past the view's far edges", crop: { x: 300, y: 200, w: 690, h: 480 } },
+    { name: "a crop outside the view", crop: { x: 2, y: 2, w: 20, h: 20 } },
+  ];
+
+  // the engine shows a canvas in every device pixel the view touches, and a box only where
+  // the view covers half of one
+  it.each(crops)("shades every pixel the view shows of the image around $name, once", ({ crop }) => {
+    for (const dpr of [1, 1.25, 1.5, 1.75, 2]) {
+      const [shownW, shownH] = [Math.round(image.w * dpr), Math.round(image.h * dpr)];
+      const shade = shadeAround(crop, image.w, image.h, shownW, shownH, 0);
+      const shaded = coverage(shade, shownW, shownH);
+      for (const [scrollX, scrollY] of [[0, 0], [61, 43], [530, 291]]) {
+        const view = { x: 7 * dpr + scrollX, y: 97 * dpr + scrollY, w: 499 * dpr, h: 333 * dpr };
+        const [farX, farY] = [view.x + view.w, view.y + view.h];
+        // as the page reads it, to a whole css pixel
+        const { within, edges } = cutToView(shade, { ...view, w: view.w + dpr / 2, h: view.h - dpr / 2 });
+        const boxes = coverage(within, shownW, shownH);
+        const onEdge = (x: number, y: number) =>
+          edges.filter((e) => x >= e.x && x < e.x + e.w && y >= e.y && y < e.y + e.h).length;
+        for (let y = Math.floor(view.y); y < Math.min(shownH, Math.ceil(farY)); y++) {
+          for (let x = Math.floor(view.x); x < Math.min(shownW, Math.ceil(farX)); x++) {
+            const at = y * shownW + x;
+            const boxed =
+              x >= Math.round(view.x) && x < Math.round(farX) && y >= Math.round(view.y) && y < Math.round(farY);
+            const count = (boxed ? boxes[at] : 0) + (shaded[at] ? onEdge(x, y) : 0);
+            if (count !== shaded[at]) throw new Error(`${count} at ${x},${y} of ${dpr}x`);
+          }
         }
       }
     }
   });
 
-  it("shades the whole image for a crop outside it", () => {
-    expect(frameAround({ x: 500, y: 0, w: 20, h: 20 }, 100, 100, 50, 50)).toEqual({
-      tiles: [],
-      around: [{ x: 0, y: 0, w: 50, h: 50 }],
-    });
+  it("leaves boxes whole that lie well inside the view", () => {
+    const box = { x: 20, y: 30, w: 100, h: 50 };
+    expect(cutToView([box], { x: 0, y: 0, w: 300.5, h: 200.25 })).toEqual({ within: [box], edges: [] });
   });
 });
 
