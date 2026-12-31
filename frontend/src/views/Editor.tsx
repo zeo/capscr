@@ -475,8 +475,10 @@ export function Editor() {
     const fy = (e.clientY - before.top) / before.height;
     stepZoom(e.deltaY < 0 ? 1 : -1);
     const after = canvasRef.getBoundingClientRect();
-    wrapRef.scrollLeft += after.left + fx * after.width - e.clientX;
-    wrapRef.scrollTop += after.top + fy * after.height - e.clientY;
+    // after zooming out the offsets can still lie past the end, where the image no longer reaches
+    const left = Math.min(wrapRef.scrollLeft, wrapRef.scrollWidth - wrapRef.clientWidth);
+    const top = Math.min(wrapRef.scrollTop, wrapRef.scrollHeight - wrapRef.clientHeight);
+    wrapRef.scrollTo(left + after.left + fx * after.width - e.clientX, top + after.top + fy * after.height - e.clientY);
   };
 
   const onKeydown = (e: KeyboardEvent) => {

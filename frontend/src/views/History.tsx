@@ -41,6 +41,7 @@ import {
   TILE_GAP,
   TILE_MIN_WIDTH,
 } from "./historyGrid";
+import { scrollToTop } from "./scroll";
 
 // the hdr pill only shows where captures can produce hdr files
 const FILTER_PILLS = () =>
@@ -247,7 +248,7 @@ function VirtualTileGrid(props: {
     on(
       () => props.scrollReset,
       () => {
-        if (scroller) scroller.scrollTop = 0;
+        scrollToTop(scroller);
         setScrollTop(0);
       },
       { defer: true },
@@ -265,7 +266,7 @@ function VirtualTileGrid(props: {
           scroller.scrollHeight - scroller.clientHeight,
         );
         if (scroller.scrollTop > maxScroll) {
-          scroller.scrollTop = maxScroll;
+          scroller.scrollTo({ top: maxScroll });
         }
         if (scroller.scrollTop !== untrack(scrollTop)) {
           setScrollTop(scroller.scrollTop);
@@ -422,7 +423,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
       [search, filter],
       () => {
         const scroller = headRef?.closest(".content") as HTMLElement | null;
-        if (scroller) scroller.scrollTop = 0;
+        scrollToTop(scroller);
         setScrollReset((n) => n + 1);
       },
       { defer: true },
