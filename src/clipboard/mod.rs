@@ -756,6 +756,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_x11_copy_outlives_its_handle_only_where_no_manager_takes_it() {
+        // a bare test server starts over when its last client leaves, and refuses new ones meanwhile
+        let _client = x11rb::connect(None);
         if crate::capture::gui_is_wayland() || x11_clipboard_manager_runs().unwrap_or(true) {
             return;
         }
