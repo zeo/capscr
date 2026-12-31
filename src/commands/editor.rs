@@ -364,9 +364,13 @@ pub fn save_edited_image(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("write failed: {e}"));
     }
+    let old_thumbnail = thumbnail_of(&buf);
     if let Err(e) = std::fs::rename(&tmp, &buf) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("rename failed: {e}"));
+    }
+    if let Some(thumbnail) = old_thumbnail {
+        let _ = std::fs::remove_file(thumbnail);
     }
     // surface the edit to the History tab so its tile picks up the new mtime
     let size = image::ImageReader::new(std::io::Cursor::new(bytes))

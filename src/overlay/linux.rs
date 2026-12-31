@@ -66,6 +66,10 @@ pub struct WindowRect {
 
 pub fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
+    // pictures of the desktop from a selection that capscr did not live to end
+    if let Some(cache) = crate::commands::app_cache_dir() {
+        let _ = std::fs::remove_dir_all(cache.join("selector"));
+    }
 }
 
 pub(crate) fn app_handle() -> Option<&'static AppHandle> {

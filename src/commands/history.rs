@@ -1,5 +1,7 @@
 use super::*;
 
+const GRID_LIMIT: usize = 1000;
+
 enum HistoryScan {
     Footer,
     Grid(usize),
@@ -182,7 +184,7 @@ pub fn latest_capture(state: &AppState) -> Option<LatestCapture> {
 
 pub fn list_captures(state: &AppState) -> Result<Vec<HistoryEntry>, String> {
     let dir = state.config.lock().unwrap().output.directory.clone();
-    let mut entries = scan_captures(&dir, history_dir().as_deref(), HistoryScan::Grid(1000));
+    let mut entries = scan_captures(&dir, history_dir().as_deref(), HistoryScan::Grid(GRID_LIMIT));
     state.with_upload_records(|records| {
         for entry in &mut entries {
             entry.uploads = records
@@ -217,7 +219,11 @@ pub fn delete_capture(path: String, state: &AppState) -> Result<(), String> {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .map(|stem| canonical.with_file_name(format!("{stem}.hdr.png")));
+    let thumbnail = thumbnail_of(&canonical);
     std::fs::remove_file(&canonical).map_err(|e| e.to_string())?;
+    if let Some(thumbnail) = thumbnail {
+        let _ = std::fs::remove_file(thumbnail);
+    }
     if let Some(sidecar) = sidecar {
         if sidecar != canonical {
             let _ = std::fs::remove_file(sidecar);
@@ -269,9 +275,7 @@ pub async fn history_thumbnail(path: String, state: &AppState) -> Result<String,
     if !is_path_allowed_with_output(&canonical, output) {
         return Err("Path is outside the allowed directories".into());
     }
-    let cache_dir = app_cache_dir()
-        .ok_or("no cache folder for thumbnails")?
-        .join("thumbs");
+    let cache_dir = thumbnail_dir().ok_or("no cache folder for thumbnails")?;
     let (sender, receiver) = claim_thumbnail_job(state, &canonical);
     if let Some(sender) = sender {
         let worker_path = canonical.clone();
@@ -626,9 +630,45 @@ fn thumbnail_png(path: &std::path::Path) -> anyhow::Result<image::RgbImage> {
     Ok(thumbnail_pixels(frame))
 }
 
-fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow::Result<PathBuf> {
+fn thumbnail_dir() -> Option<PathBuf> {
+    app_cache_dir().map(|dir| dir.join("thumbs"))
+}
+
+// where the thumbnail of a capture is kept as long as the file stays as it is now
+pub(super) fn thumbnail_of(capture: &std::path::Path) -> Option<PathBuf> {
+    let capture = std::fs::canonicalize(capture).ok()?;
+    let meta = std::fs::metadata(&capture).ok()?;
+    Some(thumbnail_path(&thumbnail_dir()?, &capture, &meta))
+}
+
+// captures also go away or change outside capscr, which leaves their thumbnails behind.
+// the grid shows this many at most and makes again what it misses
+pub fn trim_thumbnails() {
+    if let Some(dir) = thumbnail_dir() {
+        keep_newest_files(&dir, GRID_LIMIT);
+    }
+}
+
+fn keep_newest_files(dir: &std::path::Path, count: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in files.iter().skip(count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn thumbnail_path(
+    cache_dir: &std::path::Path,
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> PathBuf {
     use std::hash::{Hash, Hasher};
-    let meta = std::fs::metadata(path)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
     meta.len().hash(&mut hasher);
@@ -637,7 +677,12 @@ fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow:
             age.hash(&mut hasher);
         }
     }
-    let thumb = cache_dir.join(format!("{:016x}.jpg", hasher.finish()));
+    cache_dir.join(format!("{:016x}.jpg", hasher.finish()))
+}
+
+fn thumbnail_for(cache_dir: &std::path::Path, path: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let meta = std::fs::metadata(path)?;
+    let thumb = thumbnail_path(cache_dir, path, &meta);
     if thumb.exists() {
         return Ok(thumb);
     }
@@ -1031,6 +1076,28 @@ mod thumbnail_request_tests {
                 std::fs::read(&expected).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn only_the_newest_thumbnails_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for age in [3, 0, 2, 4, 1] {
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000 - age);
+            std::fs::File::create(dir.path().join(format!("{age}.jpg")))
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        let left = |count| {
+            keep_newest_files(dir.path(), count);
+            let entries = std::fs::read_dir(dir.path()).unwrap().flatten();
+            let mut names: Vec<_> = entries.map(|entry| entry.file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(left(5).len(), 5);
+        assert_eq!(left(3), ["0.jpg", "1.jpg", "2.jpg"]);
+        keep_newest_files(&dir.path().join("missing"), 3);
     }
 
     #[tokio::test]

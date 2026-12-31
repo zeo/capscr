@@ -253,6 +253,7 @@ fn start(
                 );
                 tracing::error!("ensure_output_dir failed at startup: {e:#}");
             }
+            commands::trim_thumbnails();
         });
     }
     // the linux selector overlay builds its windows through a stored
