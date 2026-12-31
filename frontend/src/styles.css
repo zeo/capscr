@@ -1182,25 +1182,32 @@ button.btn,
   text-shadow: 0 -1px 0 rgba(0, 0, 0, 0.35);
 }
 
+/* out of the layout until they show: the buttons are most of the boxes in the
+   grid, and the engine lays all of them out again for each row that scrolls in */
 .tile-actions {
   position: absolute;
   inset: 0 0 auto 0;
-  display: flex;
+  display: none;
   justify-content: flex-end;
   padding: 6px;
   gap: 4px;
-  opacity: 0;
   background: linear-gradient(
     to bottom,
     rgba(0, 0, 0, 0.7),
     rgba(0, 0, 0, 0)
   );
-  transition: opacity 80ms var(--easing);
 }
 
 .tile:hover .tile-actions,
 .tile:focus-within .tile-actions {
-  opacity: 1;
+  display: flex;
+  animation: tile-actions-in 80ms var(--easing);
+}
+
+@keyframes tile-actions-in {
+  from {
+    opacity: 0;
+  }
 }
 
 .icon-btn {

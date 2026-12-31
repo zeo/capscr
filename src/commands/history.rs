@@ -266,7 +266,8 @@ pub fn copy_capture_to_clipboard(path: String, state: &AppState) -> Result<(), S
 /// static grid thumbnail for the history view. full-size animated gifs
 /// dropped straight into <img> tags decode to gigabytes across a grid, and
 /// files outside the asset-protocol scope render blank; a cached first-frame
-/// jpeg in the app cache dir solves both. keyed by path + size + mtime.
+/// jpeg in the app cache dir solves both. keyed by path + size + mtime, and
+/// handed over as hex, because the page keeps every image it loads by url.
 pub async fn history_thumbnail(path: String, state: &AppState) -> Result<String, String> {
     // Snapshot only the root needed by the guard, once per tile. Release
     // the config lock before any filesystem work.
@@ -305,7 +306,10 @@ pub async fn history_thumbnail(path: String, state: &AppState) -> Result<String,
                 .remove(&canonical);
         });
     }
-    await_thumbnail(receiver).await
+    let thumbnail = await_thumbnail(receiver).await?;
+    std::fs::read(thumbnail)
+        .map(hex::encode)
+        .map_err(|error| error.to_string())
 }
 
 fn claim_thumbnail_job(

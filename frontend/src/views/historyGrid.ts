@@ -58,18 +58,34 @@ export function computeColumnCount(
   return Math.max(1, Math.floor((containerWidth + gap) / unit));
 }
 
+export function tileWidthFor(containerWidth: number, columns: number, gap = TILE_GAP): number {
+  const cols = Math.max(1, Math.floor(columns));
+  return Number.isFinite(containerWidth) && containerWidth > 0
+    ? Math.max(1, (containerWidth - gap * (cols - 1)) / cols)
+    : TILE_MIN_WIDTH;
+}
+
 export function estimateRowHeight(
   containerWidth: number,
   columns: number,
   gap = TILE_GAP,
   metaHeight = TILE_META_FALLBACK_HEIGHT,
 ): number {
-  const cols = Math.max(1, Math.floor(columns));
-  const tileWidth =
-    Number.isFinite(containerWidth) && containerWidth > 0
-      ? Math.max(1, (containerWidth - gap * (cols - 1)) / cols)
-      : TILE_MIN_WIDTH;
-  return tileWidth / TILE_ASPECT_RATIO + metaHeight;
+  return tileWidthFor(containerWidth, columns, gap) / TILE_ASPECT_RATIO + metaHeight;
+}
+
+// thumbnails are up to this wide
+export const THUMB_WIDTH = 480;
+
+// the width a tile's thumbnail is drawn for, from the tile's own in device pixels. it has only
+// two values, so that a tile keeps its canvas while the window is resized
+export const thumbBoxFor = (tileWidth: number) => (tileWidth <= THUMB_WIDTH / 2 ? THUMB_WIDTH / 2 : THUMB_WIDTH);
+
+// the engine shows a picture that it shrinks to half or less from a copy at half its size, so
+// a canvas needs no more than that
+export function thumbSize(w: number, h: number, box: number) {
+  const half = Math.max(w / box, (h * TILE_ASPECT_RATIO) / box) >= 2 && w % 2 === 0 && h % 2 === 0;
+  return half ? { w: w / 2, h: h / 2 } : { w, h };
 }
 
 export function computeGridWindow(input: GridWindowInput): GridWindow {

@@ -4,6 +4,9 @@ import {
   computeGridWindow,
   createTileDateFormatter,
   gridWindowEquals,
+  thumbBoxFor,
+  thumbSize,
+  tileWidthFor,
   TILE_GAP,
   TILE_MIN_WIDTH,
 } from "./historyGrid";
@@ -194,5 +197,26 @@ describe("computeGridWindow", () => {
       overscanRows: 3,
     });
     expect(gridWindowEquals(a, b)).toBe(true);
+  });
+});
+
+describe("thumbnail canvases", () => {
+  it("halves a thumbnail only for tiles that show it at half its size or less", () => {
+    const small = thumbBoxFor(tileWidthFor(1064, 5));
+    expect(thumbSize(480, 270, small)).toEqual({ w: 240, h: 135 });
+    expect(thumbSize(480, 1200, small)).toEqual({ w: 240, h: 600 });
+    expect(thumbSize(300, 200, small)).toEqual({ w: 300, h: 200 });
+    expect(thumbSize(200, 300, small)).toEqual({ w: 100, h: 150 });
+    const large = thumbBoxFor(tileWidthFor(1064, 5) * 1.5);
+    expect(thumbSize(480, 270, large)).toEqual({ w: 480, h: 270 });
+  });
+
+  it("keeps an odd side whole, since half of it has another shape", () => {
+    expect(thumbSize(480, 271, 240)).toEqual({ w: 480, h: 271 });
+  });
+
+  it("does not follow a tile's width while the window is resized", () => {
+    expect(new Set([181, 212.5, 240].map(thumbBoxFor)).size).toBe(1);
+    expect(new Set([240.5, 318, 700].map(thumbBoxFor)).size).toBe(1);
   });
 });

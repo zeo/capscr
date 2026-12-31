@@ -4,7 +4,7 @@ import { listen } from "./host";
 
 export type CaptureHistory = ReturnType<typeof createCaptureHistory>;
 
-// A save delivers a fresh snapshot, not fresh files for every slot. Solid's
+// A save or a delete brings a fresh snapshot, not fresh files for every slot. Solid's
 // <For> uses object identity, so preserve unchanged local image tiles. Videos
 // and upload actions have independent state; always take their latest rows.
 function reuseLocalImages(previous: HistoryEntry[] | undefined, next: HistoryEntry[]) {
@@ -34,7 +34,7 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
   let revision = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const refresh = async (fromSave: boolean) => {
+  const refresh = async (keepTiles: boolean) => {
     if (disposed) return;
     clearTimeout(timer);
     timer = undefined;
@@ -62,13 +62,13 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
       setLatest(newest);
       setFailed(error);
       const snapshot = open() ? rows : undefined;
-      setEntries((previous) => fromSave && snapshot ? reuseLocalImages(previous, snapshot) : snapshot);
+      setEntries((previous) => keepTiles && snapshot ? reuseLocalImages(previous, snapshot) : snapshot);
       setLoading(false);
     });
   };
   // Explicit reload must also retry previously failed thumbnails.
   const refetch = () => refresh(false);
-  const afterSave = () => refresh(true);
+  const catchUp = () => refresh(true);
   void refetch();
 
   // Keep just the newest entry on other tabs. Revisit the filesystem
@@ -82,11 +82,11 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
   const unlisten = listen("capscr://capture-saved", () => {
     if (disposed) return;
     if (timer === undefined) {
-      void afterSave();
+      void catchUp();
       timer = setTimeout(() => { timer = undefined; }, 250);
     } else {
       clearTimeout(timer);
-      timer = setTimeout(afterSave, 250);
+      timer = setTimeout(catchUp, 250);
     }
   }).catch((error) => {
     if (!disposed) report("history listener failed: " + error);
@@ -101,5 +101,5 @@ export function createCaptureHistory(isOpen: () => boolean, report: (message: st
     const current = latest();
     if (!disposed && current) await api.openInExplorer(current.path);
   };
-  return { entries, latest, loading, failed, refetch, revealLatest };
+  return { entries, latest, loading, failed, refetch, catchUp, revealLatest };
 }

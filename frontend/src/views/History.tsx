@@ -29,15 +29,21 @@ import {
 import { api, type HistoryEntry } from "../api";
 import type { CaptureHistory } from "../captureHistory";
 import { createThumbnailQueue } from "./thumbnailQueue";
+import { resizeEditorCanvas } from "./editorCanvas";
 import { createHistoryHints } from "./historyHints";
 import { createHistoryFilter, type FilterKind } from "./historyFilter";
 import { hdrSupported } from "../hdrSupport";
 import { TrimModal } from "../components/TrimModal";
 import {
+  computeColumnCount,
   computeGridWindow,
   createTileDateFormatter,
   DEFAULT_OVERSCAN_ROWS,
   gridWindowEquals,
+  thumbBoxFor,
+  thumbSize,
+  THUMB_WIDTH,
+  tileWidthFor,
   TILE_GAP,
   TILE_MIN_WIDTH,
 } from "./historyGrid";
@@ -60,10 +66,11 @@ const fileOnly = (e: HistoryEntry) =>
   e.is_gif || e.is_mp4 || /\.(avif|jxl)$/i.test(e.path);
 
 const requestThumbnail = createThumbnailQueue(api.historyThumbnail);
-const THUMB_CACHE_LIMIT = 2000;
-const thumbCache = new Map<string, string>();
+// jpegs of about 25 KB, for tiles that come back
+const THUMB_CACHE_LIMIT = 100;
+const thumbCache = new Map<string, Blob>();
 
-function cacheThumb(key: string, value: string) {
+function cacheThumb(key: string, value: Blob) {
   if (thumbCache.size >= THUMB_CACHE_LIMIT) {
     const oldest = thumbCache.keys().next().value;
     if (oldest !== undefined) thumbCache.delete(oldest);
@@ -71,48 +78,47 @@ function cacheThumb(key: string, value: string) {
   thumbCache.set(key, value);
 }
 
-function ThumbImg(props: { path: string; alt: string; cacheKey: string }) {
-  const [thumb, setThumb] = createSignal<string | null>(null);
-  const [failed, setFailed] = createSignal(false);
+// the engine keeps the pixels of every <img> source for as long as the page lives, so a tile
+// has its thumbnail on a canvas, which is freed with the tile
+function ThumbImg(props: { path: string; cacheKey: string; box: number }) {
+  let canvas!: HTMLCanvasElement;
+  onCleanup(() => (canvas.width = 0));
 
   createEffect(() => {
-    const path = props.path;
-    const key = props.cacheKey;
+    const { path, cacheKey: key, box } = props;
+    let current = true;
+    onCleanup(() => (current = false));
+    const show = async (jpeg: Blob) => {
+      try {
+        const image = await createImageBitmap(jpeg);
+        if (current) {
+          const { w, h } = thumbSize(image.width, image.height, box);
+          resizeEditorCanvas(canvas, w, h);
+          canvas.getContext("2d")?.drawImage(image, 0, 0, w, h);
+        }
+        image.close();
+      } catch {
+        // the tile stays empty, and a reload asks for its thumbnail again
+        thumbCache.delete(key);
+      }
+    };
     const cached = thumbCache.get(key);
     if (cached) {
-      setFailed(false);
-      setThumb(cached);
+      void show(cached);
       return;
     }
-    setThumb(null);
-    setFailed(false);
-    onCleanup(requestThumbnail(path, (resolved) => {
-      if (!resolved) {
-        setFailed(true);
-        return;
-      }
-      cacheThumb(key, resolved);
-      setThumb(resolved);
+    onCleanup(requestThumbnail(path, (hex) => {
+      if (!hex) return;
+      const jpeg = new Blob([Uint8Array.fromHex(hex)], { type: "image/jpeg" });
+      cacheThumb(key, jpeg);
+      void show(jpeg);
     }));
   });
 
-  return (
-    <Show
-      when={thumb() && !failed()}
-      fallback={<div class="tile-img" aria-hidden="true" />}
-    >
-      <img
-        class="tile-img"
-        src={fileSrc(thumb()!)}
-        alt={props.alt}
-        decoding="async"
-        onError={() => {
-          thumbCache.delete(props.cacheKey);
-          setFailed(true);
-        }}
-      />
-    </Show>
-  );
+  // most thumbnails are 16:9, and a canvas that starts at their size leaves the layout alone
+  // when they are drawn
+  const start = untrack(() => thumbSize(THUMB_WIDTH, (THUMB_WIDTH * 9) / 16, props.box));
+  return <canvas ref={canvas} class="tile-img" width={start.w} height={start.h} aria-hidden="true" />;
 }
 
 function ThumbVideo(props: { path: string }) {
@@ -147,7 +153,7 @@ function VirtualTileGrid(props: {
   entries: HistoryEntry[];
   layoutTick: number;
   scrollReset: number;
-  renderTile: (entry: HistoryEntry) => JSX.Element;
+  renderTile: (entry: HistoryEntry, thumbBox: () => number) => JSX.Element;
 }) {
   let tilesEl!: HTMLDivElement;
   let gridEl!: HTMLDivElement;
@@ -158,9 +164,12 @@ function VirtualTileGrid(props: {
   const [scrollTop, setScrollTop] = createSignal(0);
   const [gridOffsetTop, setGridOffsetTop] = createSignal(0);
   const [rowHeight, setRowHeight] = createSignal(0);
+  const [pixelRatio, setPixelRatio] = createSignal(window.devicePixelRatio);
+  const [hidden, setHidden] = createSignal(document.hidden);
 
   const measure = () => {
     if (!tilesEl || !gridEl) return;
+    setPixelRatio(window.devicePixelRatio);
     const width = tilesEl.clientWidth;
     if (width > 0) setContainerWidth(width);
     if (scroller) {
@@ -184,6 +193,24 @@ function VirtualTileGrid(props: {
     }
   };
 
+  let measuring = 0;
+  const measureSoon = () => {
+    cancelAnimationFrame(measuring);
+    measuring = requestAnimationFrame(measure);
+  };
+
+  const thumbBox = createMemo(() => {
+    const columns = computeColumnCount(containerWidth());
+    return thumbBoxFor(tileWidthFor(containerWidth(), columns) * pixelRatio());
+  });
+
+  // thumbnails at their full size take four times the memory, so fewer wait out of sight. the
+  // hub also stays loaded in the tray, where only what it opens with has to be ready
+  const overscanRows = createMemo(() => {
+    if (hidden()) return 0;
+    return thumbBox() < THUMB_WIDTH ? DEFAULT_OVERSCAN_ROWS : 1;
+  });
+
   const gridWindow = createMemo(
     () =>
       computeGridWindow({
@@ -195,7 +222,7 @@ function VirtualTileGrid(props: {
         rowHeight: rowHeight(),
         minTileWidth: TILE_MIN_WIDTH,
         gap: TILE_GAP,
-        overscanRows: DEFAULT_OVERSCAN_ROWS,
+        overscanRows: overscanRows(),
       }),
     undefined,
     { equals: gridWindowEquals },
@@ -209,30 +236,23 @@ function VirtualTileGrid(props: {
   onMount(() => {
     scroller = tilesEl.closest(".content") as HTMLElement | null;
     measure();
-    const raf =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(measure)
-        : 0;
+    measureSoon();
 
     const onScroll = () => {
       if (!scroller) return;
       setScrollTop(scroller.scrollTop);
     };
     scroller?.addEventListener("scroll", onScroll, { passive: true });
-
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(() => measure());
-      observer.observe(tilesEl);
-      if (scroller) observer.observe(scroller);
-    }
+    const onVisibility = () => setHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    // a ResizeObserver would have the engine lay the whole page out on every scrolled frame
+    window.addEventListener("resize", measure);
 
     onCleanup(() => {
-      if (raf && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(raf);
-      }
+      cancelAnimationFrame(measuring);
       scroller?.removeEventListener("scroll", onScroll);
-      observer?.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("resize", measure);
     });
   });
 
@@ -255,7 +275,8 @@ function VirtualTileGrid(props: {
     ),
   );
 
-  // clamp scroll when the list shrinks after delete, refresh, or resize
+  // clamp scroll when the list shrinks after delete, refresh, or resize, and measure again as
+  // the scrollbar can come or go with it
   createEffect(
     on(
       () => [props.entries.length, gridWindow().totalHeight] as const,
@@ -271,6 +292,7 @@ function VirtualTileGrid(props: {
         if (scroller.scrollTop !== untrack(scrollTop)) {
           setScrollTop(scroller.scrollTop);
         }
+        measureSoon();
       },
       { defer: true },
     ),
@@ -284,7 +306,7 @@ function VirtualTileGrid(props: {
         aria-hidden="true"
       />
       <div class="tiles-grid" ref={gridEl}>
-        <For each={visibleEntries()}>{(entry) => props.renderTile(entry)}</For>
+        <For each={visibleEntries()}>{(entry) => props.renderTile(entry, thumbBox)}</For>
       </div>
       <div
         class="tiles-spacer"
@@ -301,7 +323,7 @@ function formatBytes(b: number): string {
   return `${(b / 1024 / 1024).toFixed(2)} MB`;
 }
 
-export function History({ entries, loading, failed, refetch }: CaptureHistory) {
+export function History({ entries, loading, failed, refetch, catchUp }: CaptureHistory) {
   const formatDate = createTileDateFormatter();
   const renderDate = (unix: number) => {
     const date = formatDate(unix);
@@ -353,7 +375,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
     api.reuploadCapture(path)
       .then(() => {
         showFlash("ok", "re-uploaded");
-        refetch();
+        catchUp();
       })
       .catch((e: unknown) => showFlash("err", `upload failed: ${e}`));
   };
@@ -369,7 +391,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
       .then((deleted) => {
         if (!deleted) return;
         showFlash("ok", "deleted from host");
-        refetch();
+        catchUp();
       })
       .catch((e: unknown) => showFlash("err", `host delete failed: ${e}`))
       .finally(() => setDeletingRemote(null));
@@ -408,7 +430,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
   const doDelete = (path: string) => {
     api.deleteCapture(path).then(() => {
       setConfirmDelete(null);
-      refetch();
+      catchUp();
       showFlash("ok", "deleted");
     }).catch((e: unknown) => {
       setConfirmDelete(null);
@@ -552,7 +574,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
             entries={filtered()}
             layoutTick={flash() ? 1 : 0}
             scrollReset={scrollReset()}
-            renderTile={(e) => (
+            renderTile={(e, thumbBox) => (
               <div
                 class="tile"
                 role="group"
@@ -569,7 +591,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
                     fallback={
                       <ThumbImg
                         path={e.path}
-                        alt=""
+                        box={thumbBox()}
                         cacheKey={`${e.path}\0${e.size_bytes}\0${e.modified_unix}`}
                       />
                     }
@@ -713,7 +735,7 @@ export function History({ entries, loading, failed, refetch }: CaptureHistory) {
           onDone={(msg) => {
             setTrimPath(null);
             showFlash("ok", msg);
-            refetch();
+            catchUp();
           }}
         />
       </Show>

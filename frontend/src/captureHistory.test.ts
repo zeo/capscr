@@ -159,13 +159,13 @@ describe("hub capture history", () => {
     expect(list).toHaveBeenCalledTimes(4);
   });
 
-  it("keeps unchanged image identities across saves, not manual retries", async () => {
+  it("keeps unchanged image identities across saves and deletes, not manual retries", async () => {
     const images = (...names: string[]) => files(...names).map(row => ({
       ...row, size_bytes: 10, modified_unix: 123, is_gif: false, is_mp4: false, has_hdr: false, uploads: [],
     }));
     const first = images("a", "b", "c");
     list.mockResolvedValueOnce(first);
-    const { entries, refetch } = mount();
+    const { entries, refetch, catchUp } = mount();
     await settle();
     const next = images("new", "c", "a");
     list.mockResolvedValue(next);
@@ -175,6 +175,10 @@ describe("hub capture history", () => {
     expect(entries()![1]).toBe(first[2]);
     expect(entries()![2]).toBe(first[0]);
     expect(next[1]).not.toBe(first[2]);
+    list.mockResolvedValueOnce(images("new", "a"));
+    await catchUp();
+    expect(entries()).toHaveLength(2);
+    expect(entries()![1]).toBe(first[0]);
     await refetch();
     expect(entries()![1]).toBe(next[1]);
   });
