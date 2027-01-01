@@ -128,8 +128,10 @@ function Get-Reached { @(Select-String -LiteralPath $log -Pattern 'freeze-frame|
 $missed = 0
 function Test-Presses([string]$Phase, [int]$Count) {
     $before = Get-Reached
+    $pressed = [Collections.Generic.List[string]]::new()
     $times = foreach ($i in 1..$Count) {
         if ($app.HasExited) { throw "Capscr exited: $($app.ExitCode)" }
+        $pressed.Add([DateTime]::UtcNow.ToString('mm:ss.fff'))
         $chord = if ($i % 2) { [uint16[]]@(0x85) } else { [uint16[]]@(0xA2, 0xA0, 0x84) }
         [HotkeyProbe]::Press($app.Id, $chord, 10000)
     }
@@ -137,6 +139,7 @@ function Test-Presses([string]$Phase, [int]$Count) {
     $script:missed += $Count - $shown.Count
     $middle = if ($shown.Count) { $shown[[int][Math]::Floor($shown.Count / 2)] } else { 'none' }
     Write-Output "${Phase}: $($shown.Count) of $Count presses opened the selector, $((Get-Reached) - $before) reached capscr; median $middle ms; each: $($times -join ' ')"
+    if ($ReportOnly) { Write-Output "pressed at $($pressed -join ' ')" }
 }
 
 try {
@@ -155,5 +158,5 @@ try {
     }
     $app.Dispose()
 }
-if ($missed) { Get-Content -LiteralPath $log | Select-Object -First 40 }
+if ($missed -or $ReportOnly) { Get-Content -LiteralPath $log }
 if ($missed -and !$ReportOnly) { throw "$missed presses did nothing" }
