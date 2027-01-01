@@ -1138,12 +1138,16 @@ impl Drop for PendingFileMutation {
 // should retain neither the worker's image nor its raw HDR sidecar.
 fn save_worker_image(
     image: Arc<RgbaImage>,
+    png: Option<bytes::Bytes>,
     path: &std::path::Path,
     hdr: Option<crate::capture::HdrBitmap>,
     config: &Config,
 ) -> anyhow::Result<((u32, u32), HdrSidecarStatus)> {
     let dimensions = image.dimensions();
-    save_image(&image, path, config.output.format, config.output.quality)?;
+    match png {
+        Some(png) => crate::clipboard::save_encoded(&image, &png, path)?,
+        None => save_image(&image, path, config.output.format, config.output.quality)?,
+    }
     drop(image);
     let hdr_status = maybe_write_hdr_sidecar(
         path,
@@ -1160,17 +1164,24 @@ fn save_worker_keeps_only_the_callers_independent_owner() {
     let path = dir.path().join("frame.png");
     let config = Config::default();
     let image = Arc::new(RgbaImage::from_pixel(3, 5, image::Rgba([1, 2, 3, 4])));
-    let (dimensions, hdr) = save_worker_image(image.clone(), &path, None, &config).unwrap();
+    let (dimensions, hdr) = save_worker_image(image.clone(), None, &path, None, &config).unwrap();
     assert_eq!(dimensions, (3, 5));
     assert_eq!(hdr, HdrSidecarStatus::Skipped);
     assert_eq!(Arc::strong_count(&image), 1);
     assert_eq!(image::open(&path).unwrap().into_rgba8(), *image);
 
+    // An upload's bytes are the file the encoder would have written.
+    let sent = crate::upload::ImageUploader::encode(&image).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), sent);
+    let same = dir.path().join("same.png");
+    save_worker_image(image.clone(), Some(sent.clone()), &same, None, &config).unwrap();
+    assert_eq!(std::fs::read(&same).unwrap(), sent);
+
     // A directory cannot be overwritten by the PNG encoder.
     let bad_path = dir.path().join("busy.png");
     std::fs::create_dir(&bad_path).unwrap();
     let weak = Arc::downgrade(&image);
-    assert!(save_worker_image(image, &bad_path, None, &config).is_err());
+    assert!(save_worker_image(image, None, &bad_path, None, &config).is_err());
     assert!(weak.upgrade().is_none());
 }
 
@@ -1213,7 +1224,7 @@ fn run_post_action(
         std::thread::spawn(move || {
             let _pending_write = pending_write;
             let t0 = std::time::Instant::now();
-            match save_worker_image(img, &path_clone, hdr, &config_clone) {
+            match save_worker_image(img, None, &path_clone, hdr, &config_clone) {
                 Ok((dimensions, hdr_status)) => {
                     *app_state().last_save.lock().unwrap() = Some(path_clone.clone());
                     tracing::info!(
@@ -1240,6 +1251,7 @@ fn run_post_action(
     };
 
     let do_save_to_history_async = |img: Arc<RgbaImage>,
+                                    png: Option<bytes::Bytes>,
                                     hdr: Option<crate::capture::HdrBitmap>,
                                     app_handle: AppHandle,
                                     notice: Option<Arc<HistoryCaptureNotice>>|
@@ -1266,7 +1278,7 @@ fn run_post_action(
         std::thread::spawn(move || {
             let _pending_write = pending_write;
             let t0 = std::time::Instant::now();
-            let hdr_status = match save_worker_image(img, &path_clone, hdr, &config_clone) {
+            let hdr_status = match save_worker_image(img, png, &path_clone, hdr, &config_clone) {
                 Ok((dimensions, hdr_status)) => {
                     tracing::info!(
                         "Background save to history completed in {}ms",
@@ -1295,10 +1307,10 @@ fn run_post_action(
     };
 
     let do_upload =
-        |image: Arc<RgbaImage>| -> anyhow::Result<(crate::upload::UploadResult, &'static str)> {
+        |png: bytes::Bytes| -> anyhow::Result<(crate::upload::UploadResult, &'static str)> {
             let uploader = crate::upload::shared_uploader()?;
             let service = build_upload_service_for_target(&config, upload_target);
-            Ok((uploader.upload(image, &service)?, service.label()))
+            Ok((uploader.upload_png(png, &service)?, service.label()))
         };
 
     match action {
@@ -1321,8 +1333,13 @@ fn run_post_action(
         TaskPostAction::Clipboard => {
             let notice = (config.ui.show_notifications && hdr_bitmap.is_some())
                 .then(|| Arc::new(HistoryCaptureNotice::default()));
-            let history_path =
-                do_save_to_history_async(image.clone(), hdr_bitmap, app.clone(), notice.clone());
+            let history_path = do_save_to_history_async(
+                image.clone(),
+                None,
+                hdr_bitmap,
+                app.clone(),
+                notice.clone(),
+            );
             let copy_result = do_clipboard();
             drop(image);
             let pending_notice = if history_path.is_some() {
@@ -1382,9 +1399,20 @@ fn run_post_action(
         TaskPostAction::Upload => {
             let notice = (config.ui.show_notifications && hdr_bitmap.is_some())
                 .then(|| Arc::new(HistoryCaptureNotice::default()));
-            let history_path =
-                do_save_to_history_async(image.clone(), hdr_bitmap, app.clone(), notice.clone());
-            let (result, destination) = do_upload(image)?;
+            let encode = || crate::upload::ImageUploader::encode(&image);
+            // a png in the history is the very file that is sent, so it is encoded once
+            let shared =
+                (config.output.format == crate::config::ImageFormat::Png).then(encode);
+            let history_path = do_save_to_history_async(
+                image.clone(),
+                shared.as_ref().and_then(|png| png.as_ref().ok()).cloned(),
+                hdr_bitmap,
+                app.clone(),
+                notice.clone(),
+            );
+            let png = shared.unwrap_or_else(encode)?;
+            drop(image);
+            let (result, destination) = do_upload(png)?;
             finish_upload(app, &config, &result, destination, history_path.as_deref());
             Sound::Upload.play_if_enabled(config.post_capture.play_sound);
             if let Some(notice) = notice {

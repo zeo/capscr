@@ -424,6 +424,13 @@ pub(crate) fn stage_png(image: &RgbaImage, path: &Path) -> Result<()> {
     Ok(())
 }
 
+// writes a file of the image that is already encoded, under the checks save_image makes
+pub(crate) fn save_encoded(image: &RgbaImage, encoded: &[u8], path: &Path) -> Result<()> {
+    prepare_image_save(image, path)?;
+    std::fs::write(path, encoded)?;
+    Ok(())
+}
+
 // image's default png preset only run-length encodes zeros, so repeated text and
 // textures cost the same every time; a low deflate level also matches earlier bytes
 pub(crate) fn write_png(

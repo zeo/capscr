@@ -457,10 +457,18 @@ impl ImageUploader {
         image: impl std::borrow::Borrow<RgbaImage>,
         service: &UploadService,
     ) -> Result<UploadResult> {
-        let png_data = Self::encode_png(image.borrow(), MAX_UPLOAD_SIZE)?;
+        let png = Self::encode(image.borrow())?;
         // An owned capture is no longer needed while transport or retries wait.
         drop(image);
-        self.upload_raw(png_data, "image/png", "screenshot.png", service)
+        self.upload_png(png, service)
+    }
+
+    pub(crate) fn encode(image: &RgbaImage) -> Result<Bytes> {
+        Self::encode_png(image, MAX_UPLOAD_SIZE)?.into_checked()
+    }
+
+    pub(crate) fn upload_png(&self, png: Bytes, service: &UploadService) -> Result<UploadResult> {
+        self.send(png, "image/png", "screenshot.png", service)
     }
 
     pub(crate) fn upload_raw(
@@ -470,7 +478,16 @@ impl ImageUploader {
         file_name: &str,
         service: &UploadService,
     ) -> Result<UploadResult> {
-        let data = input.into_checked()?;
+        self.send(input.into_checked()?, mime, file_name, service)
+    }
+
+    fn send(
+        &self,
+        data: Bytes,
+        mime: &str,
+        file_name: &str,
+        service: &UploadService,
+    ) -> Result<UploadResult> {
         // retry transient network failures up to 3 times with exponential
         // backoff (300ms, 600ms). HTTP-status errors and parser errors are
         // NOT retried — those indicate a real problem at the destination,
