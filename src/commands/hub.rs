@@ -389,9 +389,56 @@ pub fn open_hub_window(app: &AppHandle) {
         // that would wake it, so the reopened hub stayed blank with its timers paused
         windows.act(HUB_LABEL, WindowAction::Show);
         windows.act(HUB_LABEL, WindowAction::Focus);
+        repaint_hub(app);
         return;
     }
     windows.open(hub_config(true));
+}
+
+// a hidden window loses its pixels, and ceri sends only what changed since its last frame, so the
+// hub came back blank wherever its page was still the same
+#[cfg(not(windows))]
+fn repaint_hub(app: &AppHandle) {
+    app.emit_to(HUB_LABEL, "capscr://hub-shown", ());
+}
+
+// told its size on windows, even the one it has, ceri draws its last frame in full. that needs
+// nothing from the page, and also covers a hub that was loaded hidden and never shown before
+#[cfg(windows)]
+fn repaint_hub(app: &AppHandle) {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, IsZoomed, PostMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, WM_SIZE,
+    };
+
+    let Some(ceri::NativeHandle::Win32 { hwnd }) = window_handle(app, HUB_LABEL) else {
+        return;
+    };
+    let Some(windows) = app.windows() else {
+        return;
+    };
+    // the loop runs this after the actions sent before it, so the window shows by then
+    windows.run_on_loop(move || {
+        let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        let mut client = RECT::default();
+        unsafe {
+            if IsIconic(hwnd).as_bool() || GetClientRect(hwnd, &mut client).is_err() {
+                return;
+            }
+            let state = if IsZoomed(hwnd).as_bool() {
+                SIZE_MAXIMIZED
+            } else {
+                SIZE_RESTORED
+            };
+            let size = (client.bottom << 16) | (client.right & 0xffff);
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_SIZE,
+                WPARAM(state as usize),
+                LPARAM(size as isize),
+            );
+        }
+    });
 }
 
 #[cfg(test)]

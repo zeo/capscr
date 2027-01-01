@@ -8,6 +8,7 @@ import { Settings } from "./views/Settings";
 import { History } from "./views/History";
 import { createCaptureHistory } from "./captureHistory";
 import { Destinations } from "./views/Destinations";
+import { repaintPage } from "./repaint";
 import { Tasks } from "./views/Tasks";
 import {
   captureTaskSaveState,
@@ -226,6 +227,8 @@ function Hub() {
 
   onMount(async () => {
     unlisteners.push(
+      // a hub that comes back on linux shows its page again, windows needs no help from it
+      await listen("capscr://hub-shown", () => repaintPage()),
       await listen<{ requestId: string; forceExit: boolean }>("capscr://close-requested", (e) => {
         void api.acknowledgeHubClose(e.payload.requestId)
           .then((acknowledged) => {
