@@ -1,0 +1,54 @@
+name: Windows hotkeys under load
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Older commit or tag to measure for comparison, without failing
+        required: false
+        type: string
+  push:
+    branches: [master]
+    paths:
+      - 'src/hotkeys/**'
+
+permissions:
+  contents: read
+
+jobs:
+  press:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: app
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          key: capscr-hotkey-load
+          workspaces: app
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: app/frontend
+      - run: npm run build
+        working-directory: app/frontend
+      # devtools enables the isolated CAPSCR_HOME profile; never ship this build.
+      - run: cargo build --release --locked --bin capscr --features devtools
+        working-directory: app
+      - name: Press the hotkeys with every core busy
+        shell: pwsh
+        timeout-minutes: 15
+        working-directory: app
+        env:
+          COMPARED_REF: ${{ inputs.ref }}
+        run: ../ci/hotkey-load/probe.ps1 -ReportOnly:([bool]$env:COMPARED_REF)
