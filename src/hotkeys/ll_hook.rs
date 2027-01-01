@@ -25,9 +25,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub use super::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
@@ -532,6 +533,11 @@ pub fn spawn_hook_thread() -> std::io::Result<()> {
                 .map(|h| windows::Win32::Foundation::HINSTANCE(h.0))
                 .unwrap_or_default();
 
+            // windows refuses messages to a thread that has no queue yet, and the
+            // bindings usually arrive while this one is starting
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+
             // publish our thread id so set_bindings / set_enabled / capture can
             // wake us (WM_REAPPLY) to re-evaluate which hooks should be live
             HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
@@ -549,7 +555,6 @@ pub fn spawn_hook_thread() -> std::io::Result<()> {
 
             // GetMessageW keeps the thread pumping so any installed LL hook
             // fires; it also delivers WM_HOTKEY and the WM_REAPPLY wakeups.
-            let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 if msg.message == WM_REAPPLY {
                     reapply_hooks(&mut kbd_hook, &mut mouse_hook, hinstance);
@@ -624,11 +629,18 @@ mod tests {
             vk: VK_F22.0 as u32,
             mods: MOD_CTRL | MOD_SHIFT,
         };
-        set_bindings(HashMap::from([(chord, "shot".to_string())]));
         spawn_hook_thread().unwrap();
-        while !HOOK_INSTALLED.load(Ordering::SeqCst) {
+        set_bindings(HashMap::from([(chord, "shot".to_string())]));
+        for _ in 0..500 {
+            if HOOK_INSTALLED.load(Ordering::SeqCst) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            HOOK_INSTALLED.load(Ordering::SeqCst),
+            "no hook for the bindings"
+        );
         std::thread::sleep(Duration::from_millis(300));
         let fired = || {
             let mut count = 0;
