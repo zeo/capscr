@@ -2,6 +2,31 @@
 
 format follows [keep-a-changelog](https://keepachangelog.com/en/1.1.0/) loosely. dates are release-tag dates.
 
+## [0.7.2] - 2027-01-02
+
+### security
+- zbus 5.19.3 and zvariant 5.15.2, for RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741 and RUSTSEC-2026-0752
+- linux: the kde script that places the recording bar is a private file under a random name, and the gnome extension answers only capscr
+- linux: the screencast restore token is readable by its owner only
+- a plugin's fetch pattern must start with the host it reaches, and a hook that waited for a fetch gets only the rest of its time
+
+### fixed
+- windows: the capture hotkey works while a game or a build keeps the cpu full. windows could skip it, or the selector opened seconds late; capscr now runs at high priority from the press until the picture is taken
+- windows: a hotkey press the keyboard hook misses still opens the selector, and win+l no longer leaves capscr thinking win is held
+- windows: holding the hotkey down no longer closes the selector it opened
+- the hub shows all of its contents again when it is reopened from the tray or after a capture
+- linux: region, window and fullscreen captures work again on x11; in 0.7.1 the selector closed itself
+- linux: alt, shift and ctrl work while they are held in the region selector
+- linux: a copy on x11 stays on the clipboard when no clipboard manager runs
+- searching or filtering the history keeps the thumbnails, and ctrl+wheel in the editor zooms around the pointer
+- deleting or editing a capture removes its old thumbnail; thumbnails of captures deleted elsewhere go at launch once there are more than 1000
+
+### changed
+- drawing, moving shapes, cropping and pixelating in the editor follow the pointer on 4k captures
+- the history holds only the thumbnails near the view in memory. tile buttons no longer fade out
+- linux: the x11 region selector opens in about a third of the time, and the alt loupe comes up at once
+- an upload that is also kept in the history as png is encoded once
+
 ## [0.7.1] - 2026-12-27
 
 ### security
