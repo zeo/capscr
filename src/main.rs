@@ -8,6 +8,7 @@ mod config;
 mod distro;
 mod heap;
 mod hotkeys;
+mod hurry;
 #[cfg(windows)]
 mod jumplist;
 mod marketplace;
@@ -903,7 +904,7 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
                     target_destination: None,
                     delay_ms: None,
                 };
-                if let Err(e) = commands::run_task(&task, &app) {
+                if let Err(e) = commands::run_task(&task, &app, hurry::Hurry::new()) {
                     tracing::warn!("tray gif failed: {e}");
                     commands::emit_error(&app, "gif", &e.to_string());
                 }
@@ -924,7 +925,7 @@ fn on_tray_menu(app: &AppHandle, id: &str) {
                     target_destination: None,
                     delay_ms: None,
                 };
-                if let Err(e) = commands::run_task(&task, &app) {
+                if let Err(e) = commands::run_task(&task, &app, hurry::Hurry::new()) {
                     tracing::warn!("tray mp4 failed: {e}");
                     commands::emit_error(&app, "mp4", &e.to_string());
                 }
@@ -1092,6 +1093,7 @@ fn spawn_hotkey_thread(
         std::thread::Builder::new()
             .name("capscr-hotkey-dispatch".into())
             .spawn(move || {
+                crate::hurry::answer_keys_first();
                 let mut last_fire: std::collections::HashMap<String, std::time::Instant> =
                     std::collections::HashMap::new();
                 while let Ok(ev) = hook_rx.recv() {

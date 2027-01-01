@@ -324,7 +324,11 @@ fn handle_missing_ffmpeg() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Result<()> {
+pub(crate) fn run_gif_task(
+    task: &CaptureTask,
+    app: &AppHandle,
+    hurry: Hurry,
+) -> anyhow::Result<()> {
     // cancel selection if already active
     if UnifiedSelector::active_selector_active() {
         UnifiedSelector::cancel_active_selection();
@@ -335,6 +339,7 @@ pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Resul
     let current = *state.recording_state.lock().unwrap();
     let armed_id = crate::recbar::armed_task_id();
     if armed_id.as_deref() == Some(task.id.as_str()) {
+        drop(hurry);
         crate::recbar::record(app);
         return Ok(());
     }
@@ -342,6 +347,7 @@ pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Resul
     let active_id = armed_id.or_else(|| state.recording_task_id.lock().unwrap().clone());
 
     if busy {
+        drop(hurry);
         // same task hotkey re-pressed -> user wants to stop
         // different task hotkey while recording -> reject and tell the user
         if active_id.as_deref() == Some(task.id.as_str()) {
@@ -395,6 +401,7 @@ pub(crate) fn run_gif_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Resul
     #[cfg(windows)]
     crate::recbar::prewarm(app);
     let selection = UnifiedSelector::select(None);
+    drop(hurry);
     #[cfg(windows)]
     if !matches!(selection, SelectionResult::Region(_)) {
         crate::recbar::selection_cancelled(app);

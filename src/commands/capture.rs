@@ -163,7 +163,7 @@ pub fn run_capture_pipeline(
     post: TaskPostAction,
     app: &AppHandle,
 ) -> anyhow::Result<()> {
-    run_capture_pipeline_inner(mode, post, app, None, None)
+    run_capture_pipeline_inner(mode, post, app, None, None, Hurry::new())
 }
 
 pub fn run_capture_pipeline_with_target(
@@ -172,8 +172,9 @@ pub fn run_capture_pipeline_with_target(
     app: &AppHandle,
     upload_target: Option<crate::config::TaskUploadTarget>,
     delay_override: Option<u32>,
+    hurry: Hurry,
 ) -> anyhow::Result<()> {
-    run_capture_pipeline_inner(mode, post, app, upload_target, delay_override)
+    run_capture_pipeline_inner(mode, post, app, upload_target, delay_override, hurry)
 }
 
 pub(crate) struct CaptureGate<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
@@ -193,6 +194,7 @@ fn run_capture_pipeline_inner(
     app: &AppHandle,
     upload_target: Option<crate::config::TaskUploadTarget>,
     delay_override: Option<u32>,
+    hurry: Hurry,
 ) -> anyhow::Result<()> {
     // cancel selection if already active
     if UnifiedSelector::active_selector_active() {
@@ -578,6 +580,8 @@ fn run_capture_pipeline_inner(
             return Ok(());
         }
     };
+
+    drop(hurry);
 
     // The crop now owns its pixels. Release the full desktop before waiting
     // for plugins, staging an editor file, running OCR or copying the result.
@@ -1431,8 +1435,10 @@ pub fn trigger_task(app: &AppHandle, task_id: &str) {
     };
     let app_handle = app.clone();
     let task_label = task.name.clone();
+    // raised before the thread starts, or a full cpu would keep it from starting
+    let hurry = Hurry::new();
     std::thread::spawn(move || {
-        let outcome = catch_panic(|| run_task(&task, &app_handle), "task");
+        let outcome = catch_panic(|| run_task(&task, &app_handle, hurry), "task");
         if let Err(e) = outcome {
             tracing::warn!("task '{}' failed: {e}", task.id);
             emit_error(&app_handle, "task", &format!("{}: {}", task_label, e));
@@ -1445,12 +1451,12 @@ pub fn trigger_task(app: &AppHandle, task_id: &str) {
     });
 }
 
-pub fn run_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Result<()> {
+pub fn run_task(task: &CaptureTask, app: &AppHandle, hurry: Hurry) -> anyhow::Result<()> {
     if matches!(
         task.capture_mode,
         TaskCaptureMode::RegionGif | TaskCaptureMode::RegionMp4
     ) {
-        return run_gif_task(task, app);
+        return run_gif_task(task, app, hurry);
     }
     let mode = match task.capture_mode {
         TaskCaptureMode::Region
@@ -1466,6 +1472,7 @@ pub fn run_task(task: &CaptureTask, app: &AppHandle) -> anyhow::Result<()> {
         app,
         task.target_destination,
         task.delay_ms,
+        hurry,
     )
 }
 

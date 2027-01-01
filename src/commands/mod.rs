@@ -1,6 +1,7 @@
 use crate::capture::{Capture, Rectangle, RegionCapture, ScreenCapture, WindowCapture};
 use crate::clipboard::{get_unique_filepath, save_image, show_notification, ClipboardManager};
 use crate::config::{CaptureTask, Config, TaskCaptureMode, TaskPostAction, UploadDestination};
+use crate::hurry::Hurry;
 use crate::overlay::{SelectionResult, UnifiedSelector};
 use crate::plugin::{CaptureType, PluginEvent, PluginResponse};
 use crate::recording::{GifRecorder, RecordingSettings, RecordingState, StopReason};

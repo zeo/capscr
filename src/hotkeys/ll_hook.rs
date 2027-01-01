@@ -463,6 +463,9 @@ pub fn spawn_hook_thread() -> std::io::Result<()> {
             use windows::core::PCWSTR;
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::System::Threading::GetCurrentThreadId;
+            // or a full cpu keeps the hook waiting past its timeout
+            crate::hurry::answer_keys_first();
+
             let hinstance = GetModuleHandleW(PCWSTR::null())
                 .map(|h| windows::Win32::Foundation::HINSTANCE(h.0))
                 .unwrap_or_default();
