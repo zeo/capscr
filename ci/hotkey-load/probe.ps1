@@ -155,4 +155,5 @@ try {
     }
     $app.Dispose()
 }
+if ($missed) { Get-Content -LiteralPath $log | Select-Object -First 40 }
 if ($missed -and !$ReportOnly) { throw "$missed presses did nothing" }
