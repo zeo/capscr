@@ -9,16 +9,25 @@
 // to LowLevelHooksTimeout (300ms by default on Win10/11). it MUST return
 // fast — no logging, no allocation in the hot path, no blocking. all work
 // happens on the dispatcher thread that receives HookEvents over a channel.
+//
+// windows skips a hook that answers late and can remove it for good without
+// telling anyone. so the hook thread outranks ordinary busy threads, and every
+// chord is registered with RegisterHotKey as well: the hook eats a press before
+// windows looks for hotkeys, so WM_HOTKEY only arrives for a press it missed
 
 use crossbeam_channel::Sender;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    self as keyboard, GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub use super::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
@@ -198,23 +207,18 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     let is_extended = (kb.flags.0 & 0x01) != 0;
     let vk = normalize_numpad_vk(raw_vk, is_extended);
 
-    // modifier tracking has to live inside the hook itself: GetKeyState
-    // reflects already-processed input messages, and GetAsyncKeyState is
-    // explicitly documented as unreliable for the key being delivered.
-    // see LowLevelKeyboardProc remarks on learn.microsoft.com.
-    if let Some(bit) = modifier_bit(vk) {
-        let cur = MODIFIER_STATE.load(Ordering::SeqCst);
-        let next = if is_down { cur | bit } else { cur & !bit };
-        MODIFIER_STATE.store(next, Ordering::SeqCst);
+    if is_modifier(vk) {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
     if !is_down {
+        let _ = HELD_VK.compare_exchange(vk, 0, Ordering::SeqCst, Ordering::SeqCst);
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
     HOOK_KEYDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
-    let mods = MODIFIER_STATE.load(Ordering::SeqCst);
+    let repeat = is_repeat(vk, kb.time);
+    let mods = held_modifiers();
     HOOK_LAST_VK.store(vk, Ordering::SeqCst);
     HOOK_LAST_MODS.store(mods, Ordering::SeqCst);
 
@@ -252,6 +256,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
     if let (Some(task_id), Some(tx)) = (task_id, tx) {
         HOOK_MATCHED_CALLS.fetch_add(1, Ordering::SeqCst);
+        if repeat {
+            return LRESULT(1);
+        }
         match tx.try_send(HookEvent::Fire { task_id }) {
             Ok(()) => {
                 HOOK_DISPATCH_SENT.fetch_add(1, Ordering::SeqCst);
@@ -282,7 +289,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 
         if is_down {
             HOOK_KEYDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
-            let mods = MODIFIER_STATE.load(Ordering::SeqCst);
+            let mods = held_modifiers();
             HOOK_LAST_VK.store(vk, Ordering::SeqCst);
             HOOK_LAST_MODS.store(mods, Ordering::SeqCst);
 
@@ -340,10 +347,69 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-// physical state of Ctrl/Alt/Shift/Win, updated from inside the hook on
-// every modifier key transition. zeroed at init; tracked across the life
-// of the process. see hook_proc for the update path.
-static MODIFIER_STATE: AtomicU8 = AtomicU8::new(0);
+// WM_HOTKEY means the hook was skipped for this press, or is gone: run the task
+// from here instead
+fn run_missed_press(msg: &MSG) {
+    let held = HOT_KEY_MODIFIERS(msg.lParam.0 as u32 & 0xFFFF);
+    let mods = HOTKEY_MODS
+        .iter()
+        .filter(|(_, flag)| held.contains(*flag))
+        .fold(0, |mods, (bit, _)| mods | bit);
+    let vk = (msg.lParam.0 as u32 >> 16) & 0xFFFF;
+    if is_repeat(vk, msg.time) {
+        return;
+    }
+    let Ok(reg) = registry().lock() else { return };
+    let Some(tx) = &reg.tx else { return };
+    let event = if CAPTURE_REQUEST.swap(false, Ordering::SeqCst) {
+        HookEvent::Captured { vk, mods }
+    } else {
+        match reg.bindings.get(&HookBinding { vk, mods }) {
+            Some(task_id) if reg.enabled => HookEvent::Fire {
+                task_id: task_id.clone(),
+            },
+            _ => return,
+        }
+    };
+    let _ = tx.try_send(event);
+}
+
+const HOTKEY_MODS: [(u8, HOT_KEY_MODIFIERS); 4] = [
+    (MOD_CTRL, keyboard::MOD_CONTROL),
+    (MOD_ALT, keyboard::MOD_ALT),
+    (MOD_SHIFT, keyboard::MOD_SHIFT),
+    (MOD_WIN, keyboard::MOD_WIN),
+];
+
+// asked from windows at each press and not counted from the events the hook saw:
+// one missed release, such as the win key after win+l, would leave every later
+// press with the wrong modifiers. only the key being delivered is unreliable here
+fn held_modifiers() -> u8 {
+    let bit = |vk: VIRTUAL_KEY, bit: u8| {
+        if unsafe { GetAsyncKeyState(vk.0 as i32) } < 0 {
+            bit
+        } else {
+            0
+        }
+    };
+    bit(VK_CONTROL, MOD_CTRL)
+        | bit(VK_MENU, MOD_ALT)
+        | bit(VK_SHIFT, MOD_SHIFT)
+        | bit(VK_LWIN, MOD_WIN)
+        | bit(VK_RWIN, MOD_WIN)
+}
+
+// the key that went down last and when, until its release. a held key repeats at
+// least once a second; past that the release was missed and this is a new press
+static HELD_VK: AtomicU32 = AtomicU32::new(0);
+static HELD_AT: AtomicU32 = AtomicU32::new(0);
+const LONGEST_REPEAT_MS: u32 = 1100;
+
+fn is_repeat(vk: u32, time: u32) -> bool {
+    let held = HELD_VK.swap(vk, Ordering::SeqCst) == vk;
+    let since = time.wrapping_sub(HELD_AT.swap(time, Ordering::SeqCst));
+    held && since < LONGEST_REPEAT_MS
+}
 
 // when NumLock is OFF the physical numpad keys send the cursor/nav vks
 // (VK_CLEAR for Numpad5, VK_HOME for Numpad7, etc) but with the extended
@@ -372,18 +438,14 @@ fn normalize_numpad_vk(vk: u32, is_extended: bool) -> u32 {
     }
 }
 
-fn modifier_bit(vk: u32) -> Option<u8> {
-    match vk {
-        // VK_SHIFT (both), VK_LSHIFT, VK_RSHIFT
-        0x10 | 0xA0 | 0xA1 => Some(MOD_SHIFT),
-        // VK_CONTROL (both), VK_LCONTROL, VK_RCONTROL
-        0x11 | 0xA2 | 0xA3 => Some(MOD_CTRL),
-        // VK_MENU (both), VK_LMENU, VK_RMENU
-        0x12 | 0xA4 | 0xA5 => Some(MOD_ALT),
-        // VK_LWIN, VK_RWIN
-        0x5B | 0x5C => Some(MOD_WIN),
-        _ => None,
-    }
+fn is_modifier(vk: u32) -> bool {
+    matches!(
+        vk,
+        // shift, ctrl and alt, each as either, left and right
+        0x10..=0x12 | 0xA0..=0xA5 |
+        // left and right win
+        0x5B | 0x5C
+    )
 }
 
 // install or remove the keyboard and mouse hooks to match the desired set.
@@ -433,33 +495,33 @@ unsafe fn reapply_hooks(
     HOOK_INSTALLED.store(kbd.is_some(), Ordering::SeqCst);
 }
 
+// a chord another program holds can't be registered; the hook still sees it first
+unsafe fn reapply_hotkeys(current: &mut Vec<HookBinding>) {
+    let wanted: Vec<HookBinding> = match registry().lock() {
+        Ok(reg) if reg.enabled => reg.bindings.keys().copied().collect(),
+        Ok(_) => Vec::new(),
+        Err(_) => return,
+    };
+    let keep = |binding: &&HookBinding| binding.vk != 0x05 && binding.vk != 0x06;
+    for id in 1..=current.len() as i32 {
+        let _ = UnregisterHotKey(None, id);
+    }
+    *current = wanted.iter().filter(keep).copied().collect();
+    for (id, binding) in (1..).zip(current.iter()) {
+        let flags = HOTKEY_MODS
+            .iter()
+            .filter(|(bit, _)| binding.mods & bit != 0)
+            .fold(keyboard::MOD_NOREPEAT, |flags, (_, flag)| flags | *flag);
+        if let Err(e) = RegisterHotKey(None, id, flags, binding.vk) {
+            tracing::debug!("RegisterHotKey({binding:?}) failed: {e}");
+        }
+    }
+}
+
 pub fn spawn_hook_thread() -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("capscr-llkeyboard".into())
         .spawn(|| unsafe {
-            // prime modifier state from physical key state — guards against
-            // capscr starting while the user is already holding a modifier.
-            // safe here because we're not inside the hook callback and the
-            // event we read isn't the one being delivered.
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-            };
-            let mut prime = 0u8;
-            let down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
-            if down(VK_CONTROL.0) {
-                prime |= MOD_CTRL;
-            }
-            if down(VK_MENU.0) {
-                prime |= MOD_ALT;
-            }
-            if down(VK_SHIFT.0) {
-                prime |= MOD_SHIFT;
-            }
-            if down(VK_LWIN.0) || down(VK_RWIN.0) {
-                prime |= MOD_WIN;
-            }
-            MODIFIER_STATE.store(prime, Ordering::SeqCst);
-
             use windows::core::PCWSTR;
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -476,7 +538,9 @@ pub fn spawn_hook_thread() -> std::io::Result<()> {
 
             let mut kbd_hook: Option<HHOOK> = None;
             let mut mouse_hook: Option<HHOOK> = None;
+            let mut hotkeys = Vec::new();
             reapply_hooks(&mut kbd_hook, &mut mouse_hook, hinstance);
+            reapply_hotkeys(&mut hotkeys);
             tracing::info!(
                 "LL hook thread ready (keyboard={}, mouse={})",
                 kbd_hook.is_some(),
@@ -484,10 +548,20 @@ pub fn spawn_hook_thread() -> std::io::Result<()> {
             );
 
             // GetMessageW keeps the thread pumping so any installed LL hook
-            // fires; it also delivers the WM_REAPPLY wakeups.
+            // fires; it also delivers WM_HOTKEY and the WM_REAPPLY wakeups.
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 if msg.message == WM_REAPPLY {
+                    reapply_hooks(&mut kbd_hook, &mut mouse_hook, hinstance);
+                    reapply_hotkeys(&mut hotkeys);
+                    continue;
+                }
+                if msg.message == WM_HOTKEY {
+                    run_missed_press(&msg);
+                    // the hooks may have been removed, so put them in again
+                    for hook in [kbd_hook.take(), mouse_hook.take()].into_iter().flatten() {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
                     reapply_hooks(&mut kbd_hook, &mut mouse_hook, hinstance);
                     continue;
                 }
@@ -510,6 +584,107 @@ pub fn spawn_hook_thread() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use windows::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VK_F22,
+    };
+
+    // the bindings are one per process, and cargo runs tests side by side
+    static BINDINGS: Mutex<()> = Mutex::new(());
+
+    fn key(vk: VIRTUAL_KEY, up: bool) {
+        let event = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let sent = unsafe { SendInput(&[event], std::mem::size_of::<INPUT>() as i32) };
+        assert_eq!(sent, 1, "the key was refused");
+    }
+
+    #[test]
+    fn a_press_the_hook_misses_still_runs_its_task() {
+        let _bindings = BINDINGS.lock().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        init(tx);
+        let chord = HookBinding {
+            vk: VK_F22.0 as u32,
+            mods: MOD_CTRL | MOD_SHIFT,
+        };
+        set_bindings(HashMap::from([(chord, "shot".to_string())]));
+        spawn_hook_thread().unwrap();
+        while !HOOK_INSTALLED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let fired = || {
+            let mut count = 0;
+            while let Ok(event) = rx.recv_timeout(Duration::from_millis(700)) {
+                assert!(matches!(event, HookEvent::Fire { task_id } if task_id == "shot"));
+                count += 1;
+            }
+            count
+        };
+        let press = || {
+            for vk in [VK_CONTROL, VK_SHIFT, VK_F22] {
+                key(vk, false);
+            }
+            for vk in [VK_F22, VK_SHIFT, VK_CONTROL] {
+                key(vk, true);
+            }
+        };
+
+        press();
+        assert_eq!(fired(), 1);
+
+        for _ in 0..5 {
+            key(VK_F22, false);
+        }
+        key(VK_F22, true);
+        assert_eq!(fired(), 0, "without its modifiers");
+
+        key(VK_CONTROL, false);
+        key(VK_SHIFT, false);
+        for _ in 0..5 {
+            key(VK_F22, false);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for vk in [VK_F22, VK_SHIFT, VK_CONTROL] {
+            key(vk, true);
+        }
+        assert_eq!(fired(), 1, "held down");
+
+        // a hook that can't answer in time, as on a full cpu
+        let id = HOOK_THREAD_ID.load(Ordering::SeqCst);
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, id) }.unwrap();
+        unsafe { SuspendThread(thread) };
+        press();
+        unsafe { ResumeThread(thread) };
+        assert!(fired() >= 1, "the hook was late");
+
+        let calls = HOOK_CALLS_TOTAL.load(Ordering::SeqCst);
+        press();
+        assert_eq!(fired(), 1, "after the hook was late");
+        assert!(
+            HOOK_CALLS_TOTAL.load(Ordering::SeqCst) > calls,
+            "the hook is back"
+        );
+
+        set_bindings(HashMap::new());
+    }
 
     #[test]
     fn numpad_normalization_remaps_only_non_extended() {
@@ -528,17 +703,18 @@ mod tests {
     }
 
     #[test]
-    fn modifier_bit_recognized() {
-        assert_eq!(modifier_bit(0x10), Some(MOD_SHIFT));
-        assert_eq!(modifier_bit(0xA2), Some(MOD_CTRL));
-        assert_eq!(modifier_bit(0x5B), Some(MOD_WIN));
-        assert_eq!(modifier_bit(0x12), Some(MOD_ALT));
-        assert_eq!(modifier_bit(0x41), None); // A
-        assert_eq!(modifier_bit(0x2C), None); // PrintScreen
+    fn modifiers_recognized() {
+        for vk in [0x10, 0x11, 0x12, 0xA0, 0xA2, 0xA5, 0x5B, 0x5C] {
+            assert!(is_modifier(vk), "{vk:#x}");
+        }
+        for vk in [0x41, 0x2C, 0x13, 0x5D, 0xA6] {
+            assert!(!is_modifier(vk), "{vk:#x}");
+        }
     }
 
     #[test]
     fn bindings_set_and_read() {
+        let _bindings = BINDINGS.lock().unwrap();
         let mut map = HashMap::new();
         map.insert(
             HookBinding { vk: 0x2C, mods: 0 },
@@ -553,6 +729,7 @@ mod tests {
 
     #[test]
     fn enabled_toggle_roundtrips() {
+        let _bindings = BINDINGS.lock().unwrap();
         set_enabled(false);
         assert!(!current_enabled());
         set_enabled(true);
