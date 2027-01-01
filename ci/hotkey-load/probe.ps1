@@ -85,7 +85,7 @@ public static class HotkeyProbe {
             PostMessage(selector, 0x100, new UIntPtr(27), IntPtr.Zero);
             Thread.Sleep(50);
         }
-        Thread.Sleep(400);
+        Thread.Sleep(1500);
         return shown;
     }
 }
@@ -107,36 +107,36 @@ show_notifications = false
 [[capture_tasks]]
 id = "plain"
 name = "Plain key"
-hotkey = "F24"
+hotkey = "F22"
 capture_mode = "region"
 post_action = "do-nothing"
 
 [[capture_tasks]]
 id = "chord"
 name = "Chord"
-hotkey = "Ctrl+Shift+F23"
+hotkey = "Ctrl+Shift+F21"
 capture_mode = "region"
 post_action = "do-nothing"
 '@ | Set-Content -LiteralPath (Join-Path $cfg 'config.toml') -Encoding Ascii
 
-$info = [Diagnostics.ProcessStartInfo]::new()
-$info.FileName = (Resolve-Path './target/release/capscr.exe').Path
-$info.UseShellExecute = $false
-$info.CreateNoWindow = $true
-$info.EnvironmentVariables['CAPSCR_HOME'] = $profileDir
-$app = [Diagnostics.Process]::Start($info)
+$env:CAPSCR_HOME = $profileDir
+$log = Join-Path $profileDir 'capscr.log'
+$app = Start-Process (Resolve-Path './target/release/capscr.exe').Path -PassThru -RedirectStandardOutput $log
+# a press that reached capscr freezes the screen or is turned away by an earlier capture
+function Get-Reached { @(Select-String -LiteralPath $log -Pattern 'freeze-frame|dropping new trigger').Count }
 
 $missed = 0
 function Test-Presses([string]$Phase, [int]$Count) {
+    $before = Get-Reached
     $times = foreach ($i in 1..$Count) {
         if ($app.HasExited) { throw "Capscr exited: $($app.ExitCode)" }
-        $chord = if ($i % 2) { [uint16[]]@(0x87) } else { [uint16[]]@(0xA2, 0xA0, 0x86) }
+        $chord = if ($i % 2) { [uint16[]]@(0x85) } else { [uint16[]]@(0xA2, 0xA0, 0x84) }
         [HotkeyProbe]::Press($app.Id, $chord, 10000)
     }
     $shown = @($times | Where-Object { $_ -ge 0 } | Sort-Object)
     $script:missed += $Count - $shown.Count
     $middle = if ($shown.Count) { $shown[[int][Math]::Floor($shown.Count / 2)] } else { 'none' }
-    Write-Output "${Phase}: $($shown.Count) of $Count presses opened the selector; median $middle ms; each: $($times -join ' ')"
+    Write-Output "${Phase}: $($shown.Count) of $Count presses opened the selector, $((Get-Reached) - $before) reached capscr; median $middle ms; each: $($times -join ' ')"
 }
 
 try {
