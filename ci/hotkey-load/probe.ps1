@@ -1,5 +1,5 @@
 # presses bound hotkeys on a fresh hosted runner while every core is busy and counts the
-# presses that never open the selector
+# presses that never open the selector, or only after a second
 param([switch]$ReportOnly)
 
 $ErrorActionPreference = 'Stop'
@@ -125,7 +125,7 @@ $app = Start-Process (Resolve-Path './target/release/capscr.exe').Path -PassThru
 # a press that reached capscr freezes the screen or is turned away by an earlier capture
 function Get-Reached { @(Select-String -LiteralPath $log -Pattern 'freeze-frame|dropping new trigger').Count }
 
-$missed = 0
+$missed = $slow = 0
 function Test-Presses([string]$Phase, [int]$Count) {
     $before = Get-Reached
     $pressed = [Collections.Generic.List[string]]::new()
@@ -137,6 +137,7 @@ function Test-Presses([string]$Phase, [int]$Count) {
     }
     $shown = @($times | Where-Object { $_ -ge 0 } | Sort-Object)
     $script:missed += $Count - $shown.Count
+    $script:slow += @($shown | Where-Object { $_ -gt 1000 }).Count
     $middle = if ($shown.Count) { $shown[[int][Math]::Floor($shown.Count / 2)] } else { 'none' }
     Write-Output "${Phase}: $($shown.Count) of $Count presses opened the selector, $((Get-Reached) - $before) reached capscr; median $middle ms; each: $($times -join ' ')"
     if ($ReportOnly) { Write-Output "pressed at $($pressed -join ' ')" }
@@ -158,5 +159,5 @@ try {
     }
     $app.Dispose()
 }
-if ($missed -or $ReportOnly) { Get-Content -LiteralPath $log }
-if ($missed -and !$ReportOnly) { throw "$missed presses did nothing" }
+if ($missed -or $slow -or $ReportOnly) { Get-Content -LiteralPath $log }
+if (($missed -or $slow) -and !$ReportOnly) { throw "$missed presses did nothing, $slow took over a second" }

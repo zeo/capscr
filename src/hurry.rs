@@ -19,23 +19,49 @@ pub struct Hurry(());
 
 impl Hurry {
     pub fn new() -> Self {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if state.holders == 0 {
-            state.before = raise();
-        }
-        state.holders += 1;
+        undisturbed(|| {
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if state.holders == 0 {
+                state.before = raise();
+            }
+            state.holders += 1;
+        });
         Self(())
     }
 }
 
 impl Drop for Hurry {
     fn drop(&mut self) {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.holders -= 1;
-        if state.holders == 0 {
-            restore(state.before);
-        }
+        undisturbed(|| {
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.holders -= 1;
+            if state.holders == 0 {
+                restore(state.before);
+            }
+        });
     }
+}
+
+// on a full cpu a thread can lose its core the moment the process is back to normal. it
+// must not hold the lock by then, or the next press waits seconds for it
+#[cfg(windows)]
+fn undisturbed(work: impl FnOnce()) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+        THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    unsafe {
+        let thread = GetCurrentThread();
+        let before = THREAD_PRIORITY(GetThreadPriority(thread));
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+        work();
+        let _ = SetThreadPriority(thread, before);
+    }
+}
+
+#[cfg(not(windows))]
+fn undisturbed(work: impl FnOnce()) {
+    work();
 }
 
 // for the two threads that wait for hotkeys: above every ordinary thread, and only
@@ -93,7 +119,8 @@ fn restore(_before: u32) {}
 mod tests {
     use super::*;
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetPriorityClass, HIGH_PRIORITY_CLASS,
+        GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetThreadPriority,
+        HIGH_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL,
     };
 
     #[test]
@@ -108,5 +135,10 @@ mod tests {
         assert_eq!(class(), HIGH_PRIORITY_CLASS.0);
         drop(second);
         assert_eq!(class(), before);
+        let thread = unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_eq!(
+            thread, THREAD_PRIORITY_NORMAL.0,
+            "its own priority is back too"
+        );
     }
 }
