@@ -182,10 +182,16 @@ pub(crate) struct CaptureGate<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
 impl Drop for CaptureGate<'_> {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
-        // the frozen frame, the selection and a clipboard-only capture's copies
-        // are dropped by now
+        // the frozen frame and the selection are dropped by now
         crate::heap::trim_soon();
     }
+}
+
+fn opens_editor(post: TaskPostAction) -> bool {
+    matches!(
+        post,
+        TaskPostAction::OpenEditor | TaskPostAction::Prompt | TaskPostAction::Annotate
+    )
 }
 
 fn run_capture_pipeline_inner(
@@ -217,7 +223,7 @@ fn run_capture_pipeline_inner(
     }
     // reset the gate on every exit (success, error, panic) so the user never
     // has to restart capscr to unstick the trigger.
-    let _gate = CaptureGate(&gate_state.capture_in_progress);
+    let gate = CaptureGate(&gate_state.capture_in_progress);
 
     // wayland compositors bake the pointer into the grab; windows composites
     // it afterwards, so this hint only steers the linux capture calls
@@ -586,6 +592,12 @@ fn run_capture_pipeline_inner(
     // The crop now owns its pixels. Release the full desktop before waiting
     // for plugins, staging an editor file, running OCR or copying the result.
     drop(frozen_frame);
+
+    // the next capture may start while this one is uploaded, read or copied; quit
+    // and updates wait for the work instead. an editor would open over the next
+    // selector, so a capture headed there holds the gate until it has
+    let work = PendingFileMutation::begin().map_err(anyhow::Error::msg)?;
+    let _gate = opens_editor(post).then_some(gate);
     // These actions never write a sidecar, and plugins receive only SDR.
     // Save-capable actions still use the config snapshot after dispatch.
     if matches!(
@@ -738,7 +750,7 @@ fn run_capture_pipeline_inner(
         return Ok(());
     }
 
-    let result = run_post_action(app, state, image, hdr_bitmap, post, upload_target);
+    let result = run_post_action(app, state, image, hdr_bitmap, post, upload_target, &work);
     result.map(|_| ())
 }
 
@@ -1120,6 +1132,16 @@ impl PendingFileMutation {
     }
 }
 
+// a part of work that already counts can't be refused, even if a quit began since
+impl Clone for PendingFileMutation {
+    fn clone(&self) -> Self {
+        app_state()
+            .pending_file_mutations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
 impl Drop for PendingFileMutation {
     fn drop(&mut self) {
         let before = app_state()
@@ -1131,6 +1153,25 @@ impl Drop for PendingFileMutation {
             crate::heap::trim_soon();
         }
     }
+}
+
+#[test]
+fn work_that_began_before_a_quit_can_still_save() {
+    crate::state::manage(AppState::new(Config::default()));
+    let pending = || {
+        app_state()
+            .pending_file_mutations
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let work = PendingFileMutation::begin().unwrap();
+    let quit = MutationShutdownGuard::claim().unwrap();
+    assert!(PendingFileMutation::begin().is_err());
+    let save = work.clone();
+    drop(work);
+    assert_eq!(pending(), 1, "quit waits for the save");
+    drop(save);
+    assert_eq!(pending(), 0);
+    drop(quit);
 }
 
 // The worker needs the SDR pixels only through the main encode. Return
@@ -1197,6 +1238,7 @@ fn run_post_action(
     hdr_bitmap: Option<crate::capture::HdrBitmap>,
     action: TaskPostAction,
     upload_target: Option<crate::config::TaskUploadTarget>,
+    work: &PendingFileMutation,
 ) -> anyhow::Result<Option<PathBuf>> {
     let config = state.config.lock().unwrap().clone();
 
@@ -1213,7 +1255,7 @@ fn run_post_action(
                          app_handle: AppHandle,
                          on_saved: OnCaptureSaved|
      -> anyhow::Result<PathBuf> {
-        let pending_write = PendingFileMutation::begin().map_err(anyhow::Error::msg)?;
+        let pending_write = work.clone();
         if let Err(e) = std::fs::create_dir_all(&config.output.directory) {
             tracing::warn!("failed to create output dir: {e}");
         }
@@ -1259,13 +1301,7 @@ fn run_post_action(
         if !config.ui.save_clipboard_to_history {
             return None;
         }
-        let pending_write = match PendingFileMutation::begin() {
-            Ok(pending_write) => pending_write,
-            Err(error) => {
-                tracing::warn!("history save skipped: {error}");
-                return None;
-            }
-        };
+        let pending_write = work.clone();
         let history_dir = history_dir()?;
         if let Err(e) = std::fs::create_dir_all(&history_dir) {
             tracing::warn!("failed to create history dir: {e}");
