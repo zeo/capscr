@@ -218,7 +218,15 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     }
 
     HOOK_KEYDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
-    let repeat = is_repeat(vk, kb.time);
+    let mut repeat = is_repeat(vk, kb.time);
+    if repeat && MISSED.load(Ordering::SeqCst) {
+        // its release may have been missed too. windows still has the key as it was
+        // before this event, and as down only if the press went past the hook
+        repeat = unsafe { GetAsyncKeyState(raw_vk as i32) } < 0;
+    }
+    if !repeat {
+        MISSED.store(false, Ordering::SeqCst);
+    }
     let mods = held_modifiers();
     HOOK_LAST_VK.store(vk, Ordering::SeqCst);
     HOOK_LAST_MODS.store(mods, Ordering::SeqCst);
@@ -357,7 +365,10 @@ fn run_missed_press(msg: &MSG) {
         .filter(|(_, flag)| held.contains(*flag))
         .fold(0, |mods, (bit, _)| mods | bit);
     let vk = (msg.lParam.0 as u32 >> 16) & 0xFFFF;
-    if is_repeat(vk, msg.time) {
+    // windows sends one for a press however long the key is held, so this is a repeat
+    // only of a press the hook did see
+    let repeat = is_repeat(vk, msg.time);
+    if !MISSED.swap(true, Ordering::SeqCst) && repeat {
         return;
     }
     let Ok(reg) = registry().lock() else { return };
@@ -405,6 +416,9 @@ fn held_modifiers() -> u8 {
 static HELD_VK: AtomicU32 = AtomicU32::new(0);
 static HELD_AT: AtomicU32 = AtomicU32::new(0);
 const LONGEST_REPEAT_MS: u32 = 1100;
+// that key went past the hook and windows sent WM_HOTKEY for it. in front of a window
+// run as administrator the hook sees neither the presses nor the releases
+static MISSED: AtomicBool = AtomicBool::new(false);
 
 fn is_repeat(vk: u32, time: u32) -> bool {
     let held = HELD_VK.swap(vk, Ordering::SeqCst) == vk;
@@ -595,7 +609,7 @@ mod tests {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VK_F22,
+        VK_F21, VK_F22,
     };
 
     // the bindings are one per process, and cargo runs tests side by side
@@ -695,6 +709,74 @@ mod tests {
             "the hook is back"
         );
 
+        set_bindings(HashMap::new());
+    }
+
+    #[test]
+    fn quick_presses_run_when_the_hook_misses_their_releases() {
+        let _bindings = BINDINGS.lock().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        init(tx);
+        let vk = VK_F21.0 as u32;
+        let down = || unsafe { GetAsyncKeyState(vk as i32) } < 0;
+        // pressed while nothing is bound, so that windows has it as down
+        set_bindings(HashMap::new());
+        key(VK_F21, false);
+        for _ in 0..100 {
+            if down() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(down(), "the key did not go down");
+
+        set_bindings(HashMap::from([(
+            HookBinding { vk, mods: 0 },
+            "shot".to_string(),
+        )]));
+        let missed = |time| {
+            run_missed_press(&MSG {
+                message: WM_HOTKEY,
+                lParam: LPARAM((vk << 16) as isize),
+                time,
+                ..Default::default()
+            })
+        };
+        let seen = |message: u32, time| {
+            let event = KBDLLHOOKSTRUCT {
+                vkCode: vk,
+                time,
+                ..Default::default()
+            };
+            let event = LPARAM(&raw const event as isize);
+            unsafe { hook_proc(0, WPARAM(message as usize), event) };
+        };
+        let fired = || rx.try_iter().count();
+
+        seen(WM_KEYUP, 9_900);
+        missed(10_000);
+        seen(WM_KEYDOWN, 10_500);
+        seen(WM_KEYDOWN, 10_530);
+        assert_eq!(fired(), 1, "still held");
+
+        key(VK_F21, true);
+        for _ in 0..100 {
+            if !down() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        missed(10_900);
+        missed(11_300);
+        assert_eq!(fired(), 2, "behind an elevated window");
+        seen(WM_KEYDOWN, 11_700);
+        assert_eq!(fired(), 1, "in front of another window again");
+
+        seen(WM_KEYDOWN, 11_900);
+        missed(12_000);
+        assert_eq!(fired(), 0, "the hook answered late");
+
+        seen(WM_KEYUP, 12_100);
         set_bindings(HashMap::new());
     }
 
